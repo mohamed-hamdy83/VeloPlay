@@ -32,8 +32,10 @@ from src.library.models import (
     VideoRecord,
     filter_display_badges,
     format_display_filename,
+    format_display_folder_name,
     format_duration_ms,
     format_file_size,
+    format_folder_name,
     format_media_filename,
     format_resolution_badge,
     format_total_duration_ms,
@@ -56,6 +58,7 @@ class ThumbnailCanvas(QWidget):
         duration_text: str = "",
         progress_ratio: float = 0.0,
         top_left_badge: tuple[str, str] | None = None,  # (text, hex_bg_color)
+        top_right_badge: tuple[str, str] | None = None,  # (text, hex_bg_color)
         dimmed: bool = False,
         placeholder_icon: str = "🎬",
         radius: int = 6,
@@ -66,6 +69,7 @@ class ThumbnailCanvas(QWidget):
         self._duration_text = duration_text
         self._progress_ratio = max(0.0, min(1.0, progress_ratio))
         self._top_left_badge = top_left_badge
+        self._top_right_badge = top_right_badge
         self._dimmed = dimmed
         self._placeholder_icon = placeholder_icon
         self._radius = radius
@@ -120,6 +124,23 @@ class ThumbnailCanvas(QWidget):
             th = fm.height()
             bx, by = 6.0, 6.0
             bw, bh = tw + 12.0, th + 4.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(bg_hex))
+            painter.drawRoundedRect(QRectF(bx, by, bw, bh), 4, 4)
+            painter.setPen(QColor("#FFFFFF"))
+            painter.drawText(QRectF(bx, by, bw, bh), Qt.AlignmentFlag.AlignCenter, badge_text)
+
+        # Top-right pill badge (PINNED / QUEUED)
+        if self._top_right_badge is not None:
+            badge_text, bg_hex = self._top_right_badge
+            badge_font = QFont("Segoe UI", 8, QFont.Weight.Bold)
+            painter.setFont(badge_font)
+            fm = QFontMetrics(badge_font)
+            tw = fm.horizontalAdvance(badge_text)
+            th = fm.height()
+            bw, bh = tw + 12.0, th + 4.0
+            bx = self.width() - bw - 6.0
+            by = 6.0
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(bg_hex))
             painter.drawRoundedRect(QRectF(bx, by, bw, bh), 4, 4)
@@ -195,7 +216,9 @@ class ContinueWatchingCard(QFrame):
 
         folder_lbl = QLabel()
         folder_lbl.setObjectName("tinyMuted")
-        _elide(folder_lbl, f"{video.folder_name}  •  {format_duration_ms(video.last_position_ms)}", 160)
+        clean_folder = format_display_folder_name(video.folder_name) if video.folder_name else ""
+        _elide(folder_lbl, f"{clean_folder}  •  {format_duration_ms(video.last_position_ms)}", 160)
+        folder_lbl.setToolTip(f"{video.folder_name}\n{video.folder_path}" if video.folder_path else video.folder_name)
         bottom.addWidget(folder_lbl, 1)
 
         resume_btn = QPushButton("▶")
@@ -219,6 +242,7 @@ class FolderCard(QFrame):
     open_requested = Signal(object)  # FolderRecord
     resume_requested = Signal(object)  # FolderRecord
     toggle_hidden_requested = Signal(object)  # FolderRecord
+    toggle_pinned_requested = Signal(object)  # FolderRecord
     mark_all_watched_requested = Signal(object, bool)  # FolderRecord, watched
     explorer_requested = Signal(object)  # FolderRecord
 
@@ -236,6 +260,8 @@ class FolderCard(QFrame):
             self.setProperty("highlighted", "true")
         elif folder.is_hidden:
             self.setProperty("hiddenItem", "true")
+        elif folder.is_pinned:
+            self.setProperty("pinned", "true")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         if is_list_mode:
@@ -244,7 +270,7 @@ class FolderCard(QFrame):
             self._build_grid(is_most_recent_folder)
 
     def _build_grid(self, is_most_recent: bool) -> None:
-        self.setFixedSize(262, 238)
+        self.setFixedSize(262, 260)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(6)
@@ -254,6 +280,8 @@ class FolderCard(QFrame):
             badge = ("HIDDEN", "#996515")
         elif is_most_recent:
             badge = ("LAST PLAYED", "#0078D4")
+
+        right_badge: tuple[str, str] | None = ("PINNED", "#B07B1A") if self.folder.is_pinned else None
 
         watched_ratio = (
             self.folder.watched_count / self.folder.video_count
@@ -267,22 +295,37 @@ class FolderCard(QFrame):
             duration_text=format_total_duration_ms(self.folder.total_duration_ms),
             progress_ratio=watched_ratio if watched_ratio > 0 else 0.0,
             top_left_badge=badge,
+            top_right_badge=right_badge,
             dimmed=self.folder.is_hidden,
             placeholder_icon="📁",
         )
         layout.addWidget(thumb)
 
+        formatted = format_folder_name(self.folder.name)
         name_lbl = QLabel()
         name_lbl.setObjectName("cardTitle")
-        _elide(name_lbl, self.folder.name, 236)
+        _elide(name_lbl, formatted.display_title, 236)
         name_lbl.setToolTip(f"{self.folder.name}\n{self.folder.path}")
         layout.addWidget(name_lbl)
+
+        if formatted.badges:
+            pills_row = QHBoxLayout()
+            pills_row.setContentsMargins(0, 0, 0, 0)
+            pills_row.setSpacing(4)
+            for badge_text in formatted.badges[:3]:
+                b_lbl = QLabel(badge_text)
+                b_lbl.setObjectName("badgeMeta")
+                pills_row.addWidget(b_lbl)
+            pills_row.addStretch(1)
+            layout.addLayout(pills_row)
 
         count_txt = "1 video" if self.folder.video_count == 1 else f"{self.folder.video_count} videos"
         meta_txt = f"{count_txt}  •  {self.folder.watched_count}/{self.folder.video_count} watched"
         meta_lbl = QLabel(meta_txt)
         meta_lbl.setObjectName("mutedLabel")
         layout.addWidget(meta_lbl)
+
+        layout.addStretch(1)
 
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 2, 0, 0)
@@ -305,13 +348,14 @@ class FolderCard(QFrame):
             path_lbl = QLabel()
             path_lbl.setObjectName("tinyMuted")
             _elide(path_lbl, self.folder.path, 230)
+            path_lbl.setToolTip(self.folder.path)
             footer.addWidget(path_lbl, 1)
 
         layout.addLayout(footer)
 
     def _build_list(self, is_most_recent: bool) -> None:
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(84)
+        self.setFixedHeight(88)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 8, 14, 8)
         layout.setSpacing(14)
@@ -336,14 +380,19 @@ class FolderCard(QFrame):
         info.setContentsMargins(0, 2, 0, 2)
         info.setSpacing(3)
 
+        formatted = format_folder_name(self.folder.name)
         title_row = QHBoxLayout()
         title_row.setContentsMargins(0, 0, 0, 0)
         title_row.setSpacing(8)
-        name_lbl = QLabel(self.folder.name)
+        name_lbl = QLabel(formatted.display_title)
         name_lbl.setObjectName("cardTitle")
-        name_lbl.setToolTip(self.folder.path)
+        name_lbl.setToolTip(f"{self.folder.name}\n{self.folder.path}")
         title_row.addWidget(name_lbl)
 
+        if self.folder.is_pinned:
+            pin_badge = QLabel("PINNED")
+            pin_badge.setObjectName("badgePinned")
+            title_row.addWidget(pin_badge)
         if is_most_recent:
             lp_badge = QLabel("LAST PLAYED")
             lp_badge.setObjectName("badgeBlue")
@@ -355,13 +404,22 @@ class FolderCard(QFrame):
         title_row.addStretch(1)
         info.addLayout(title_row)
 
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
         count_txt = "1 video" if self.folder.video_count == 1 else f"{self.folder.video_count} videos"
         meta_lbl = QLabel(
             f"{count_txt}  •  {format_total_duration_ms(self.folder.total_duration_ms)}  •  "
             f"{self.folder.watched_count}/{self.folder.video_count} watched"
         )
         meta_lbl.setObjectName("mutedLabel")
-        info.addWidget(meta_lbl)
+        meta_row.addWidget(meta_lbl)
+        for badge_text in formatted.badges[:5]:
+            b_lbl = QLabel(badge_text)
+            b_lbl.setObjectName("badgeMeta")
+            meta_row.addWidget(b_lbl)
+        meta_row.addStretch(1)
+        info.addLayout(meta_row)
 
         sub_text = (
             f"Last played: {format_display_filename(self.folder.last_played_video_name)}"
@@ -398,6 +456,11 @@ class FolderCard(QFrame):
             act_resume.triggered.connect(lambda: self.resume_requested.emit(self.folder))
 
         menu.addSeparator()
+        pin_label = "Unpin Folder" if self.folder.is_pinned else "Pin Folder"
+        act_pin = menu.addAction(pin_label)
+        act_pin.triggered.connect(lambda: self.toggle_pinned_requested.emit(self.folder))
+
+        menu.addSeparator()
         act_watched = menu.addAction("Mark All as Watched")
         act_watched.triggered.connect(lambda: self.mark_all_watched_requested.emit(self.folder, True))
         act_unwatched = menu.addAction("Mark All as Unwatched")
@@ -419,6 +482,7 @@ class VideoCard(QFrame):
 
     play_requested = Signal(object, bool)  # VideoRecord, resume (True/False)
     toggle_watched_requested = Signal(object, bool)  # VideoRecord, target_watched
+    toggle_watch_later_requested = Signal(object, bool)  # VideoRecord, add (True=add, False=remove)
     rename_requested = Signal(object)  # VideoRecord
     delete_requested = Signal(object)  # VideoRecord
     explorer_requested = Signal(object)  # VideoRecord
@@ -428,11 +492,13 @@ class VideoCard(QFrame):
         video: VideoRecord,
         is_list_mode: bool = False,
         is_last_played: bool = False,
+        in_queue: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.video = video
         self._is_last_played = is_last_played
+        self._in_queue = bool(in_queue)
         self.setObjectName("mediaCard")
         if is_last_played:
             self.setProperty("highlighted", "true")
@@ -461,6 +527,8 @@ class VideoCard(QFrame):
         elif self.video.is_new:
             badge = ("NEW", "#0078D4")
 
+        right_badge: tuple[str, str] | None = ("QUEUED", "#1E88E5") if self._in_queue else None
+
         thumb = ThumbnailCanvas(
             thumb_path=self.video.thumb_path,
             width=236,
@@ -468,6 +536,7 @@ class VideoCard(QFrame):
             duration_text=format_duration_ms(self.video.duration_ms),
             progress_ratio=self.video.progress_ratio if self.video.last_position_ms > 0 else 0.0,
             top_left_badge=badge,
+            top_right_badge=right_badge,
             dimmed=self.video.is_watched,
         )
         layout.addWidget(thumb)
@@ -572,6 +641,10 @@ class VideoCard(QFrame):
             n_badge = QLabel("NEW")
             n_badge.setObjectName("badgeNew")
             title_row.addWidget(n_badge)
+        if self._in_queue:
+            q_badge = QLabel("QUEUED")
+            q_badge.setObjectName("badgeBlue")
+            title_row.addWidget(q_badge)
         title_row.addStretch(1)
         info.addLayout(title_row)
 
@@ -650,6 +723,14 @@ class VideoCard(QFrame):
                 f"▶ Resume at {format_duration_ms(self.video.last_position_ms)}"
             )
             act_resume.triggered.connect(lambda: self.play_requested.emit(self.video, True))
+
+        menu.addSeparator()
+        if self._in_queue:
+            act_queue = menu.addAction("Remove from Watch Later")
+            act_queue.triggered.connect(lambda: self.toggle_watch_later_requested.emit(self.video, False))
+        else:
+            act_queue = menu.addAction("Add to Watch Later")
+            act_queue.triggered.connect(lambda: self.toggle_watch_later_requested.emit(self.video, True))
 
         menu.addSeparator()
         if self.video.is_watched:

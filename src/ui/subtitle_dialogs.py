@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from src.config import get_app_icon_path
 from src.database.db import LibraryDatabase
+from src.library.models import CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY, format_display_folder_name
 from src.player.adjustments import (
     AUTO_PIP_ON_MINIMIZE_SETTING_KEY,
     BACKGROUND_AUDIO_SETTING_KEY,
@@ -156,6 +157,14 @@ class SettingsDialog(QDialog):
         pb_hint.setObjectName("mutedLabel")
         pb_hint.setWordWrap(True)
         pb_layout.addWidget(pb_hint)
+
+        self.cw_group_by_folder_cb = QCheckBox(
+            "Group Continue Watching by folder (one card per series)"
+        )
+        self.cw_group_by_folder_cb.setChecked(
+            self._db.get_setting(CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY, "1") != "0"
+        )
+        pb_layout.addWidget(self.cw_group_by_folder_cb)
         layout.addWidget(pb_card)
 
         # Hidden Folders card (Feature 8)
@@ -288,8 +297,9 @@ class SettingsDialog(QDialog):
             info = QVBoxLayout()
             info.setContentsMargins(0, 0, 0, 0)
             info.setSpacing(1)
-            name_lbl = QLabel(folder.name)
+            name_lbl = QLabel(format_display_folder_name(folder.name))
             name_lbl.setObjectName("cardTitle")
+            name_lbl.setToolTip(f"{folder.name}\n{folder.path}")
             path_lbl = QLabel(folder.path)
             path_lbl.setObjectName("tinyMuted")
             path_lbl.setToolTip(folder.path)
@@ -323,6 +333,10 @@ class SettingsDialog(QDialog):
         self._db.set_setting(
             AUTO_PIP_ON_MINIMIZE_SETTING_KEY,
             "1" if self.auto_pip_cb.isChecked() else "0",
+        )
+        self._db.set_setting(
+            CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY,
+            "1" if self.cw_group_by_folder_cb.isChecked() else "0",
         )
         self._db.set_setting("opensubtitles_api_key", self.api_key_input.text().strip())
         langs = self.langs_input.text().strip().lower() or "en"

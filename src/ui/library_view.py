@@ -110,6 +110,8 @@ class LibraryView(QWidget):
 
     add_root_requested = Signal()
     manage_roots_requested = Signal()
+    queue_requested = Signal()
+    stats_requested = Signal()
     settings_requested = Signal()
     rescan_requested = Signal()
     open_file_requested = Signal()
@@ -148,11 +150,11 @@ class LibraryView(QWidget):
         header.setObjectName("topHeader")
         header.setFixedHeight(60)
         h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(16, 0, 16, 0)
-        h_layout.setSpacing(10)
+        h_layout.setContentsMargins(10, 0, 10, 0)
+        h_layout.setSpacing(4)
 
         logo = QLabel()
-        logo.setFixedSize(34, 34)
+        logo.setFixedSize(28, 28)
         logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         logo.setStyleSheet("background: transparent;")
         png_icon = get_resource_path("assets/icon.png")
@@ -161,8 +163,8 @@ class LibraryView(QWidget):
         if not logo_pm.isNull():
             logo.setPixmap(
                 logo_pm.scaled(
-                    32,
-                    32,
+                    26,
+                    26,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
@@ -179,11 +181,12 @@ class LibraryView(QWidget):
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search folders or videos…")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setMinimumWidth(180)
-        self.search_input.setMaximumWidth(320)
+        self.search_input.setMinimumWidth(85)
+        self.search_input.setMaximumWidth(280)
         self.search_input.textChanged.connect(lambda _: self.schedule_refresh())
 
         self.sort_combo = QComboBox()
+        self.sort_combo.setStyleSheet("QComboBox { min-width: 72px; padding: 4px 6px; }")
         for label, key in FOLDER_SORT_OPTIONS:
             self.sort_combo.addItem(label, key)
         idx = next((i for i, (_, k) in enumerate(FOLDER_SORT_OPTIONS) if k == self._sort_field), 0)
@@ -191,57 +194,77 @@ class LibraryView(QWidget):
         self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
 
         self.sort_dir_btn = QPushButton("↓" if self._sort_desc else "↑")
-        self.sort_dir_btn.setFixedWidth(34)
+        self.sort_dir_btn.setObjectName("headerBtn")
+        self.sort_dir_btn.setFixedWidth(26)
         self.sort_dir_btn.setToolTip("Toggle ascending / descending sort")
         self.sort_dir_btn.clicked.connect(self._toggle_sort_dir)
 
         self.grid_btn = QPushButton("Grid")
         self.grid_btn.setObjectName("segmentBtn")
+        self.grid_btn.setStyleSheet("padding: 4px 7px;")
         self.grid_btn.setCheckable(True)
         self.grid_btn.setChecked(self._view_mode == "grid")
         self.grid_btn.clicked.connect(lambda: self._set_view_mode("grid"))
 
         self.list_btn = QPushButton("List")
         self.list_btn.setObjectName("segmentBtn")
+        self.list_btn.setStyleSheet("padding: 4px 7px;")
         self.list_btn.setCheckable(True)
         self.list_btn.setChecked(self._view_mode == "list")
         self.list_btn.clicked.connect(lambda: self._set_view_mode("list"))
 
         self.hidden_btn = QPushButton("Hidden")
+        self.hidden_btn.setObjectName("headerBtn")
         self.hidden_btn.setCheckable(True)
         self.hidden_btn.setChecked(self._show_hidden)
         self.hidden_btn.setToolTip("Show hidden / excluded folders")
         self.hidden_btn.clicked.connect(self._toggle_show_hidden)
 
         self.refresh_btn = QPushButton("↻")
-        self.refresh_btn.setFixedWidth(34)
+        self.refresh_btn.setObjectName("headerBtn")
+        self.refresh_btn.setFixedWidth(26)
         self.refresh_btn.setToolTip("Rescan all root folders")
         self.refresh_btn.clicked.connect(self.rescan_requested.emit)
 
+        self.queue_btn = QPushButton("Queue")
+        self.queue_btn.setObjectName("headerBtn")
+        self.queue_btn.setToolTip("Open Watch Later / Up Next Queue")
+        self.queue_btn.clicked.connect(self.queue_requested.emit)
+
+        self.stats_btn = QPushButton("Stats")
+        self.stats_btn.setObjectName("headerBtn")
+        self.stats_btn.setToolTip("View Library Watch Stats")
+        self.stats_btn.clicked.connect(self.stats_requested.emit)
+
         self.manage_btn = QPushButton("Folders")
+        self.manage_btn.setObjectName("headerBtn")
         self.manage_btn.setToolTip("Manage watched root folders")
         self.manage_btn.clicked.connect(self.manage_roots_requested.emit)
 
         self.settings_btn = QPushButton("Settings")
-        self.settings_btn.setToolTip("OpenSubtitles API & Subtitle Settings")
+        self.settings_btn.setObjectName("headerBtn")
+        self.settings_btn.setToolTip("Preferences, Library & OpenSubtitles Settings")
         self.settings_btn.clicked.connect(self.settings_requested.emit)
 
-        add_btn = QPushButton("+ Add Folder")
+        add_btn = QPushButton("+ Add")
         add_btn.setObjectName("primaryBtn")
+        add_btn.setStyleSheet("padding: 5px 10px; font-size: 12px;")
+        add_btn.setToolTip("Add a video root folder")
         add_btn.clicked.connect(self.add_root_requested.emit)
 
-        open_file_btn = QPushButton("Open File")
+        open_file_btn = QPushButton("Open")
+        open_file_btn.setObjectName("headerBtn")
         open_file_btn.setToolTip("Open a standalone video file (Ctrl+O)")
         open_file_btn.clicked.connect(self.open_file_requested.emit)
 
         self.return_btn = QPushButton("▶ Player")
+        self.return_btn.setObjectName("headerBtn")
         self.return_btn.setVisible(False)
         self.return_btn.setToolTip("Return to active video")
         self.return_btn.clicked.connect(self.return_to_player_requested.emit)
 
         h_layout.addWidget(logo)
         h_layout.addWidget(title)
-        h_layout.addSpacing(6)
         h_layout.addWidget(self.search_input, 1)
         h_layout.addWidget(self.sort_combo)
         h_layout.addWidget(self.sort_dir_btn)
@@ -249,6 +272,8 @@ class LibraryView(QWidget):
         h_layout.addWidget(self.list_btn)
         h_layout.addWidget(self.hidden_btn)
         h_layout.addWidget(self.refresh_btn)
+        h_layout.addWidget(self.queue_btn)
+        h_layout.addWidget(self.stats_btn)
         h_layout.addWidget(self.manage_btn)
         h_layout.addWidget(self.settings_btn)
         h_layout.addWidget(open_file_btn)
@@ -454,7 +479,11 @@ class LibraryView(QWidget):
         self._db.set_setting("show_hidden", "1" if checked else "0")
         self.refresh()
 
+    def update_queue_count(self, count: int) -> None:
+        self.queue_btn.setText(f"Queue ({count})" if count > 0 else "Queue")
+
     def refresh(self) -> None:
+        self.update_queue_count(self._db.get_watch_later_count())
         roots = self._db.get_root_folders()
         search = self.search_input.text().strip()
         has_roots = len(roots) > 0
@@ -506,6 +535,7 @@ class LibraryView(QWidget):
             card.open_requested.connect(lambda f: self.folder_opened.emit(f.id))
             card.resume_requested.connect(lambda f: self.folder_resume_requested.emit(f.id))
             card.toggle_hidden_requested.connect(self._on_toggle_folder_hidden)
+            card.toggle_pinned_requested.connect(self._on_toggle_folder_pinned)
             card.mark_all_watched_requested.connect(self._on_mark_all_watched)
             card.explorer_requested.connect(lambda f: self.explorer_requested.emit(f.path))
             cards.append(card)
@@ -531,6 +561,9 @@ class LibraryView(QWidget):
 
     def _on_toggle_folder_hidden(self, folder: FolderRecord) -> None:
         self._db.set_folder_hidden(folder.id, not folder.is_hidden)
+
+    def _on_toggle_folder_pinned(self, folder: FolderRecord) -> None:
+        self._db.set_folder_pinned(folder.id, not folder.is_pinned)
 
     def _on_mark_all_watched(self, folder: FolderRecord, watched: bool) -> None:
         self._db.set_folder_all_watched(folder.id, watched)

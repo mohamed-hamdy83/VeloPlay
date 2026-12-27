@@ -19,10 +19,14 @@ from PySide6.QtCore import QObject, Signal, Slot
 
 from src.config import get_db_path
 from src.library.models import (
+    CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY,
     WATCHED_THRESHOLD,
     FolderRecord,
+    FolderWatchStat,
+    LibraryStats,
     RootFolderRecord,
     VideoRecord,
+    format_display_folder_name,
     normalize_fs_path,
 )
 
@@ -53,6 +57,7 @@ class LibraryDatabase(QObject):
     folders_changed = Signal()
     video_updated = Signal(int)  # video_id
     roots_changed = Signal()
+    queue_changed = Signal()
     metadata_needed = Signal(list)  # list[tuple[path, need_probe, need_thumb]]
 
     def __init__(self, db_path: Path | str | None = None, parent: QObject | None = None) -> None:
@@ -71,55 +76,125 @@ class LibraryDatabase(QObject):
         return self._db_path
 
     def _init_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS root_folders (
+                id INTEGER PRIMARY KEY,
+                path TEXT UNIQUE,
+                added_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS folders (
+                id INTEGER PRIMARY KEY,
+                path TEXT UNIQUE,
+                name TEXT,
+                is_hidden INTEGER DEFAULT 0,
+                is_pinned INTEGER DEFAULT 0,
+                last_played_video_id INTEGER,
+                last_played_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS videos (
+                id INTEGER PRIMARY KEY,
+                folder_id INTEGER,
+                path TEXT UNIQUE,
+                filename TEXT,
+                duration_ms INTEGER,
+                file_size INTEGER,
+                width INTEGER,
+                height INTEGER,
+                added_at INTEGER,
+                last_position_ms INTEGER DEFAULT 0,
+                is_watched INTEGER DEFAULT 0,
+                last_played_at INTEGER,
+                audio_delay_ms INTEGER DEFAULT 0,
+                sub_delay_ms INTEGER DEFAULT 0,
+                thumb_path TEXT,
+                FOREIGN KEY (folder_id) REFERENCES folders(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS watch_later (
+                id INTEGER PRIMARY KEY,
+                video_id INTEGER UNIQUE NOT NULL,
+                position INTEGER NOT NULL,
+                added_at INTEGER NOT NULL,
+                FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key PRIMARY KEY,
+                value TEXT
+            );
+            """
+        )
+        self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        """Idempotently migrate older VeloPlay SQLite schemas in place with zero data loss."""
         with self._conn:
-            self._conn.executescript(
+            folder_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(folders)").fetchall()
+            }
+            if "is_pinned" not in folder_cols:
+                self._conn.execute(
+                    "ALTER TABLE folders ADD COLUMN is_pinned INTEGER DEFAULT 0"
+                )
+            if "is_hidden" not in folder_cols:
+                self._conn.execute(
+                    "ALTER TABLE folders ADD COLUMN is_hidden INTEGER DEFAULT 0"
+                )
+            if "last_played_video_id" not in folder_cols:
+                self._conn.execute(
+                    "ALTER TABLE folders ADD COLUMN last_played_video_id INTEGER"
+                )
+            if "last_played_at" not in folder_cols:
+                self._conn.execute(
+                    "ALTER TABLE folders ADD COLUMN last_played_at INTEGER"
+                )
+
+            video_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(videos)").fetchall()
+            }
+            if "audio_delay_ms" not in video_cols:
+                self._conn.execute(
+                    "ALTER TABLE videos ADD COLUMN audio_delay_ms INTEGER DEFAULT 0"
+                )
+            if "sub_delay_ms" not in video_cols:
+                self._conn.execute(
+                    "ALTER TABLE videos ADD COLUMN sub_delay_ms INTEGER DEFAULT 0"
+                )
+            if "thumb_path" not in video_cols:
+                self._conn.execute(
+                    "ALTER TABLE videos ADD COLUMN thumb_path TEXT"
+                )
+
+            self._conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS root_folders (
+                CREATE TABLE IF NOT EXISTS watch_later (
                     id INTEGER PRIMARY KEY,
-                    path TEXT UNIQUE,
-                    added_at INTEGER
-                );
-
-                CREATE TABLE IF NOT EXISTS folders (
-                    id INTEGER PRIMARY KEY,
-                    path TEXT UNIQUE,
-                    name TEXT,
-                    is_hidden INTEGER DEFAULT 0,
-                    last_played_video_id INTEGER,
-                    last_played_at INTEGER
-                );
-
-                CREATE TABLE IF NOT EXISTS videos (
-                    id INTEGER PRIMARY KEY,
-                    folder_id INTEGER,
-                    path TEXT UNIQUE,
-                    filename TEXT,
-                    duration_ms INTEGER,
-                    file_size INTEGER,
-                    width INTEGER,
-                    height INTEGER,
-                    added_at INTEGER,
-                    last_position_ms INTEGER DEFAULT 0,
-                    is_watched INTEGER DEFAULT 0,
-                    last_played_at INTEGER,
-                    audio_delay_ms INTEGER DEFAULT 0,
-                    sub_delay_ms INTEGER DEFAULT 0,
-                    thumb_path TEXT,
-                    FOREIGN KEY (folder_id) REFERENCES folders(id) ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS settings (
-                    key PRIMARY KEY,
-                    value TEXT
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_videos_folder_id
-                    ON videos(folder_id);
-                CREATE INDEX IF NOT EXISTS idx_videos_last_played_at
-                    ON videos(last_played_at);
-                CREATE INDEX IF NOT EXISTS idx_folders_last_played_at
-                    ON folders(last_played_at);
+                    video_id INTEGER UNIQUE NOT NULL,
+                    position INTEGER NOT NULL,
+                    added_at INTEGER NOT NULL,
+                    FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
+                )
                 """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_videos_folder_id ON videos(folder_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_videos_last_played_at ON videos(last_played_at)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_folders_last_played_at ON folders(last_played_at)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_folders_is_pinned ON folders(is_pinned)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_watch_later_position ON watch_later(position)"
             )
 
     # ------------------------------------------------------------------
@@ -181,6 +256,7 @@ class LibraryDatabase(QObject):
         if not row:
             return
         removed_path = str(row["path"])
+        queue_before = self.get_watch_later_count()
         with self._conn:
             self._conn.execute("DELETE FROM root_folders WHERE id = ?", (root_id,))
             remaining_roots = [
@@ -194,8 +270,12 @@ class LibraryDatabase(QObject):
                     _is_under_root(fpath, other) for other in remaining_roots
                 ):
                     self._conn.execute("DELETE FROM folders WHERE id = ?", (int(frow["id"]),))
+            self._compact_watch_later_positions()
+        queue_after = self.get_watch_later_count()
         self.roots_changed.emit()
         self.library_changed.emit()
+        if queue_after != queue_before:
+            self.queue_changed.emit()
 
     def is_path_under_any_root(self, path: str) -> bool:
         return any(_is_under_root(path, root.path) for root in self.get_root_folders())
@@ -223,6 +303,7 @@ class LibraryDatabase(QObject):
                 "added_at": int(item.get("added_at", now)),
             }
 
+        queue_before = self.get_watch_later_count()
         with self._conn:
             # Build folder map keyed case-insensitively
             existing_folders = {
@@ -328,8 +409,13 @@ class LibraryDatabase(QObject):
                     self._conn.execute("DELETE FROM folders WHERE id = ?", (int(erow["id"]),))
                     changed = True
 
+            self._compact_watch_later_positions()
+
+        queue_after = self.get_watch_later_count()
         if changed:
             self.library_changed.emit()
+        if queue_after != queue_before:
+            self.queue_changed.emit()
         if needs_meta:
             self.metadata_needed.emit(needs_meta)
 
@@ -707,6 +793,138 @@ class LibraryDatabase(QObject):
             )
         self.library_changed.emit()
 
+    @Slot(int, bool)
+    def set_folder_pinned(self, folder_id: int, pinned: bool) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE folders SET is_pinned = ? WHERE id = ?",
+                (1 if pinned else 0, folder_id),
+            )
+        self.library_changed.emit()
+
+    # ------------------------------------------------------------------
+    # Watch Later / Up Next Queue
+    # ------------------------------------------------------------------
+    def _compact_watch_later_positions(self) -> None:
+        rows = self._conn.execute(
+            "SELECT id, position FROM watch_later ORDER BY position ASC, id ASC"
+        ).fetchall()
+        for idx, r in enumerate(rows):
+            if int(r["position"]) != idx:
+                self._conn.execute(
+                    "UPDATE watch_later SET position = ? WHERE id = ?",
+                    (idx, int(r["id"])),
+                )
+
+    def get_watch_later_queue(self) -> list[VideoRecord]:
+        rows = self._conn.execute(
+            """
+            SELECT v.*, f.name AS folder_name, f.path AS folder_path
+            FROM watch_later wl
+            JOIN videos v ON v.id = wl.video_id
+            JOIN folders f ON f.id = v.folder_id
+            ORDER BY wl.position ASC, wl.id ASC
+            """
+        ).fetchall()
+        return [self._row_to_video(r) for r in rows]
+
+    def get_watch_later_video_ids(self) -> set[int]:
+        rows = self._conn.execute("SELECT video_id FROM watch_later").fetchall()
+        return {int(r["video_id"]) for r in rows}
+
+    def is_in_watch_later(self, video_id: int) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM watch_later WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+        return row is not None
+
+    def get_watch_later_count(self) -> int:
+        row = self._conn.execute("SELECT COUNT(*) AS cnt FROM watch_later").fetchone()
+        return int(row["cnt"] or 0) if row else 0
+
+    @Slot(int)
+    def add_to_watch_later(self, video_id: int) -> bool:
+        exists_video = self._conn.execute(
+            "SELECT 1 FROM videos WHERE id = ?",
+            (video_id,),
+        ).fetchone()
+        if not exists_video:
+            return False
+        existing = self._conn.execute(
+            "SELECT 1 FROM watch_later WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+        if existing:
+            return False
+        now = int(time.time())
+        with self._conn:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(position), -1) AS max_pos FROM watch_later"
+            ).fetchone()
+            next_pos = int(row["max_pos"]) + 1 if row else 0
+            self._conn.execute(
+                "INSERT INTO watch_later (video_id, position, added_at) VALUES (?, ?, ?)",
+                (video_id, next_pos, now),
+            )
+        self.queue_changed.emit()
+        return True
+
+    @Slot(int)
+    def remove_from_watch_later(self, video_id: int) -> bool:
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM watch_later WHERE video_id = ?",
+                (video_id,),
+            )
+            deleted = cur.rowcount > 0
+            if deleted:
+                self._compact_watch_later_positions()
+        if deleted:
+            self.queue_changed.emit()
+        return deleted
+
+    @Slot(int, int)
+    def move_watch_later_item(self, video_id: int, delta: int) -> bool:
+        if delta == 0:
+            return False
+        rows = self._conn.execute(
+            "SELECT id, video_id FROM watch_later ORDER BY position ASC, id ASC"
+        ).fetchall()
+        idx = next((i for i, r in enumerate(rows) if int(r["video_id"]) == video_id), -1)
+        if idx < 0:
+            return False
+        new_idx = max(0, min(len(rows) - 1, idx + delta))
+        if new_idx == idx:
+            return False
+        ordered = [int(r["id"]) for r in rows]
+        item_id = ordered.pop(idx)
+        ordered.insert(new_idx, item_id)
+        with self._conn:
+            for pos, row_id in enumerate(ordered):
+                self._conn.execute(
+                    "UPDATE watch_later SET position = ? WHERE id = ?",
+                    (pos, row_id),
+                )
+        self.queue_changed.emit()
+        return True
+
+    @Slot(int)
+    def move_watch_later_up(self, video_id: int) -> bool:
+        return self.move_watch_later_item(video_id, -1)
+
+    @Slot(int)
+    def move_watch_later_down(self, video_id: int) -> bool:
+        return self.move_watch_later_item(video_id, 1)
+
+    @Slot()
+    def clear_watch_later(self) -> None:
+        with self._conn:
+            cur = self._conn.execute("DELETE FROM watch_later")
+            had_rows = cur.rowcount > 0
+        if had_rows:
+            self.queue_changed.emit()
+
     # ------------------------------------------------------------------
     # Rename / Delete Mutations
     # ------------------------------------------------------------------
@@ -730,6 +948,7 @@ class LibraryDatabase(QObject):
         if not row:
             return
         folder_id = int(row["folder_id"])
+        queue_before = self.get_watch_later_count()
         with self._conn:
             self._conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
             self._repair_folder_last_played(folder_id)
@@ -739,7 +958,11 @@ class LibraryDatabase(QObject):
             ).fetchone()
             if remaining and int(remaining["cnt"]) == 0:
                 self._conn.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
+            self._compact_watch_later_positions()
+        queue_after = self.get_watch_later_count()
         self.library_changed.emit()
+        if queue_after != queue_before:
+            self.queue_changed.emit()
 
     def _repair_folder_last_played(self, folder_id: int) -> None:
         frow = self._conn.execute(
@@ -818,7 +1041,8 @@ class LibraryDatabase(QObject):
         rows = self._conn.execute(
             """
             SELECT
-                f.id, f.path, f.name, f.is_hidden, f.last_played_video_id, f.last_played_at,
+                f.id, f.path, f.name, f.is_hidden, COALESCE(f.is_pinned, 0) AS is_pinned,
+                f.last_played_video_id, f.last_played_at,
                 COUNT(v.id) AS video_count
             FROM folders f
             LEFT JOIN videos v ON v.folder_id = f.id
@@ -833,6 +1057,7 @@ class LibraryDatabase(QObject):
                 path=str(r["path"]),
                 name=str(r["name"]),
                 is_hidden=True,
+                is_pinned=bool(r["is_pinned"]),
                 last_played_video_id=(
                     int(r["last_played_video_id"]) if r["last_played_video_id"] is not None else None
                 ),
@@ -858,7 +1083,8 @@ class LibraryDatabase(QObject):
         rows = self._conn.execute(
             f"""
             SELECT
-                f.id, f.path, f.name, f.is_hidden, f.last_played_video_id, f.last_played_at,
+                f.id, f.path, f.name, f.is_hidden, COALESCE(f.is_pinned, 0) AS is_pinned,
+                f.last_played_video_id, f.last_played_at,
                 COUNT(v.id) AS video_count,
                 COALESCE(SUM(CASE WHEN v.is_watched = 1 THEN 1 ELSE 0 END), 0) AS watched_count,
                 COALESCE(SUM(COALESCE(v.duration_ms, 0)), 0) AS total_duration_ms,
@@ -890,6 +1116,7 @@ class LibraryDatabase(QObject):
                 path=str(r["path"]),
                 name=str(r["name"]),
                 is_hidden=bool(r["is_hidden"]),
+                is_pinned=bool(r["is_pinned"]),
                 last_played_video_id=(
                     int(r["last_played_video_id"]) if r["last_played_video_id"] is not None else None
                 ),
@@ -921,27 +1148,37 @@ class LibraryDatabase(QObject):
                 f
                 for f in folders
                 if query in f.name.casefold()
+                or query in format_display_folder_name(f.name).casefold()
                 or query in f.path.casefold()
                 or f.id in matching_folder_ids
             ]
 
-        if sort_field == "date_added":
-            folders.sort(key=lambda f: f.latest_added_at, reverse=sort_desc)
-        elif sort_field == "duration":
-            folders.sort(key=lambda f: f.total_duration_ms, reverse=sort_desc)
-        elif sort_field == "size":
-            folders.sort(key=lambda f: f.total_size, reverse=sort_desc)
-        elif sort_field == "last_played":
-            folders.sort(key=lambda f: (f.last_played_at or 0, _natural_key(f.name)), reverse=sort_desc)
-        else:
-            folders.sort(key=lambda f: _natural_key(f.name), reverse=sort_desc)
-        return folders
+        def _sort_group(group: list[FolderRecord]) -> list[FolderRecord]:
+            if sort_field == "date_added":
+                group.sort(key=lambda f: f.latest_added_at, reverse=sort_desc)
+            elif sort_field == "duration":
+                group.sort(key=lambda f: f.total_duration_ms, reverse=sort_desc)
+            elif sort_field == "size":
+                group.sort(key=lambda f: f.total_size, reverse=sort_desc)
+            elif sort_field == "last_played":
+                group.sort(
+                    key=lambda f: (f.last_played_at or 0, _natural_key(f.name)),
+                    reverse=sort_desc,
+                )
+            else:
+                group.sort(key=lambda f: _natural_key(f.name), reverse=sort_desc)
+            return group
+
+        pinned = [f for f in folders if f.is_pinned]
+        unpinned = [f for f in folders if not f.is_pinned]
+        return _sort_group(pinned) + _sort_group(unpinned)
 
     def get_folder_by_id(self, folder_id: int) -> FolderRecord | None:
         row = self._conn.execute(
             """
             SELECT
-                f.id, f.path, f.name, f.is_hidden, f.last_played_video_id, f.last_played_at,
+                f.id, f.path, f.name, f.is_hidden, COALESCE(f.is_pinned, 0) AS is_pinned,
+                f.last_played_video_id, f.last_played_at,
                 COUNT(v.id) AS video_count,
                 COALESCE(SUM(CASE WHEN v.is_watched = 1 THEN 1 ELSE 0 END), 0) AS watched_count,
                 COALESCE(SUM(COALESCE(v.duration_ms, 0)), 0) AS total_duration_ms,
@@ -967,6 +1204,7 @@ class LibraryDatabase(QObject):
             path=str(row["path"]),
             name=str(row["name"]),
             is_hidden=bool(row["is_hidden"]),
+            is_pinned=bool(row["is_pinned"]),
             last_played_video_id=(
                 int(row["last_played_video_id"]) if row["last_played_video_id"] is not None else None
             ),
@@ -982,6 +1220,16 @@ class LibraryDatabase(QObject):
             last_played_duration_ms=int(row["lp_dur_ms"] or 0),
             last_played_is_watched=bool(row["lp_watched"]),
         )
+
+    def get_folder_by_path(self, path: str) -> FolderRecord | None:
+        norm = normalize_fs_path(path)
+        row = self._conn.execute(
+            "SELECT id FROM folders WHERE path = ? COLLATE NOCASE",
+            (norm,),
+        ).fetchone()
+        if not row:
+            return None
+        return self.get_folder_by_id(int(row["id"]))
 
     def get_videos_in_folder(
         self,
@@ -1007,23 +1255,142 @@ class LibraryDatabase(QObject):
 
         return self._sort_videos(videos, sort_field, sort_desc)
 
-    def get_continue_watching(self, limit: int = 20, include_hidden: bool = False) -> list[VideoRecord]:
+    def get_continue_watching(
+        self,
+        limit: int = 20,
+        include_hidden: bool = False,
+        group_by_folder: bool | None = None,
+    ) -> list[VideoRecord]:
+        if group_by_folder is None:
+            group_by_folder = self.get_setting(CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY, "1") != "0"
         hidden_clause = "" if include_hidden else "AND f.is_hidden = 0"
-        rows = self._conn.execute(
+        if group_by_folder:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM (
+                    SELECT
+                        v.*,
+                        f.name AS folder_name,
+                        f.path AS folder_path,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY v.folder_id
+                            ORDER BY v.last_played_at DESC, v.id DESC
+                        ) AS _rn
+                    FROM videos v
+                    JOIN folders f ON f.id = v.folder_id
+                    WHERE v.is_watched = 0
+                      AND v.last_position_ms > 0
+                      AND v.last_played_at IS NOT NULL
+                      {hidden_clause}
+                )
+                WHERE _rn = 1
+                ORDER BY last_played_at DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                f"""
+                SELECT v.*, f.name AS folder_name, f.path AS folder_path
+                FROM videos v
+                JOIN folders f ON f.id = v.folder_id
+                WHERE v.is_watched = 0
+                  AND v.last_position_ms > 0
+                  AND v.last_played_at IS NOT NULL
+                  {hidden_clause}
+                ORDER BY v.last_played_at DESC, v.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._row_to_video(r) for r in rows]
+
+    def get_library_stats(
+        self,
+        top_limit: int = 5,
+        include_hidden: bool = False,
+    ) -> LibraryStats:
+        """Compute library watch statistics directly from SQLite."""
+        hidden_clause = "" if include_hidden else "WHERE f.is_hidden = 0"
+        watched_expr = (
+            "CASE "
+            "WHEN COALESCE(v.is_watched, 0) = 1 THEN COALESCE(v.duration_ms, 0) "
+            "WHEN COALESCE(v.duration_ms, 0) > 0 "
+            "THEN MIN(MAX(0, COALESCE(v.last_position_ms, 0)), COALESCE(v.duration_ms, 0)) "
+            "ELSE MAX(0, COALESCE(v.last_position_ms, 0)) "
+            "END"
+        )
+
+        summary = self._conn.execute(
             f"""
-            SELECT v.*, f.name AS folder_name, f.path AS folder_path
+            SELECT
+                COUNT(v.id) AS total_videos,
+                COALESCE(SUM(CASE WHEN COALESCE(v.is_watched, 0) = 1 THEN 1 ELSE 0 END), 0) AS completed_videos,
+                COALESCE(SUM(CASE WHEN COALESCE(v.is_watched, 0) = 0 AND COALESCE(v.last_position_ms, 0) > 0 THEN 1 ELSE 0 END), 0) AS in_progress_videos,
+                COALESCE(SUM({watched_expr}), 0) AS total_watched_ms,
+                COALESCE(SUM(COALESCE(v.duration_ms, 0)), 0) AS total_duration_ms
             FROM videos v
             JOIN folders f ON f.id = v.folder_id
-            WHERE v.is_watched = 0
-              AND v.last_position_ms > 0
-              AND v.last_played_at IS NOT NULL
-              {hidden_clause}
-            ORDER BY v.last_played_at DESC
-            LIMIT ?
-            """,
-            (limit,),
+            {hidden_clause}
+            """
+        ).fetchone()
+
+        folder_stats_rows = self._conn.execute(
+            f"""
+            SELECT
+                f.id AS folder_id,
+                f.name AS folder_name,
+                f.path AS folder_path,
+                COALESCE(f.is_pinned, 0) AS is_pinned,
+                COUNT(v.id) AS video_count,
+                COALESCE(SUM(CASE WHEN COALESCE(v.is_watched, 0) = 1 THEN 1 ELSE 0 END), 0) AS watched_count,
+                COALESCE(SUM({watched_expr}), 0) AS watched_ms,
+                COALESCE(SUM(COALESCE(v.duration_ms, 0)), 0) AS total_duration_ms,
+                MAX(
+                    CASE
+                        WHEN COALESCE(v.is_watched, 0) = 1
+                          OR COALESCE(v.last_position_ms, 0) > 0
+                          OR v.last_played_at IS NOT NULL
+                        THEN 1 ELSE 0
+                    END
+                ) AS is_active
+            FROM folders f
+            JOIN videos v ON v.folder_id = f.id
+            {hidden_clause}
+            GROUP BY f.id
+            HAVING COUNT(v.id) > 0
+            ORDER BY watched_ms DESC, watched_count DESC, f.name COLLATE NOCASE ASC
+            """
         ).fetchall()
-        return [self._row_to_video(r) for r in rows]
+
+        total_folders = len(folder_stats_rows)
+        active_folders = sum(1 for r in folder_stats_rows if int(r["is_active"] or 0) == 1)
+        top_folders = [
+            FolderWatchStat(
+                folder_id=int(r["folder_id"]),
+                folder_name=str(r["folder_name"]),
+                folder_path=str(r["folder_path"]),
+                video_count=int(r["video_count"] or 0),
+                watched_count=int(r["watched_count"] or 0),
+                watched_ms=int(r["watched_ms"] or 0),
+                total_duration_ms=int(r["total_duration_ms"] or 0),
+                is_pinned=bool(r["is_pinned"]),
+            )
+            for r in folder_stats_rows
+            if int(r["watched_ms"] or 0) > 0 or int(r["watched_count"] or 0) > 0
+        ][: max(0, int(top_limit))]
+
+        return LibraryStats(
+            total_watched_ms=int(summary["total_watched_ms"] or 0) if summary else 0,
+            completed_videos=int(summary["completed_videos"] or 0) if summary else 0,
+            total_videos=int(summary["total_videos"] or 0) if summary else 0,
+            active_folders=active_folders,
+            total_folders=total_folders,
+            in_progress_videos=int(summary["in_progress_videos"] or 0) if summary else 0,
+            total_duration_ms=int(summary["total_duration_ms"] or 0) if summary else 0,
+            top_folders=top_folders,
+        )
 
     def get_video_by_path(self, path: str) -> VideoRecord | None:
         norm = normalize_fs_path(path)

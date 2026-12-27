@@ -150,6 +150,42 @@ class _WorkerSignals(QObject):
     task_finished = Signal()
 
 
+def scan_folder_immediate(folder_path: str) -> list[dict[str, Any]]:
+    """Non-recursively list supported video files directly inside folder_path."""
+    folder = Path(folder_path)
+    if not folder.is_dir():
+        return []
+    norm_dir = normalize_fs_path(folder)
+    folder_name = Path(norm_dir).name or norm_dir
+    discovered: list[dict[str, Any]] = []
+    try:
+        for entry in os.scandir(folder):
+            if not entry.is_file():
+                continue
+            ext = os.path.splitext(entry.name)[1].lower()
+            if ext not in VIDEO_EXTENSIONS:
+                continue
+            try:
+                st = entry.stat()
+                file_size = int(st.st_size)
+                added_at = int(st.st_ctime or st.st_mtime)
+            except OSError:
+                continue
+            discovered.append(
+                {
+                    "path": normalize_fs_path(entry.path),
+                    "folder_path": norm_dir,
+                    "folder_name": folder_name,
+                    "filename": entry.name,
+                    "file_size": file_size,
+                    "added_at": added_at,
+                }
+            )
+    except Exception as exc:
+        log.warning("Error scanning single folder %s: %s", folder_path, exc)
+    return discovered
+
+
 class _SingleFolderScanRunnable(QRunnable):
     """Non-recursively scans one immediate folder for video files (used by Explorer/IPC opens)."""
 
@@ -165,36 +201,9 @@ class _SingleFolderScanRunnable(QRunnable):
             self._signals.task_finished.emit()
             return
         norm_dir = normalize_fs_path(folder)
-        folder_name = Path(norm_dir).name or norm_dir
-        discovered: list[dict[str, Any]] = []
-        try:
-            for entry in os.scandir(folder):
-                if not entry.is_file():
-                    continue
-                ext = os.path.splitext(entry.name)[1].lower()
-                if ext not in VIDEO_EXTENSIONS:
-                    continue
-                try:
-                    st = entry.stat()
-                    file_size = int(st.st_size)
-                    added_at = int(st.st_ctime or st.st_mtime)
-                except OSError:
-                    continue
-                discovered.append(
-                    {
-                        "path": normalize_fs_path(entry.path),
-                        "folder_path": norm_dir,
-                        "folder_name": folder_name,
-                        "filename": entry.name,
-                        "file_size": file_size,
-                        "added_at": added_at,
-                    }
-                )
-        except Exception as exc:
-            log.warning("Error scanning single folder %s: %s", self._folder_path, exc)
-        finally:
-            self._signals.single_folder_completed.emit(norm_dir, discovered)
-            self._signals.task_finished.emit()
+        discovered = scan_folder_immediate(norm_dir)
+        self._signals.single_folder_completed.emit(norm_dir, discovered)
+        self._signals.task_finished.emit()
 
 
 class _FolderScanRunnable(QRunnable):

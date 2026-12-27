@@ -25,8 +25,13 @@ from send2trash import send2trash
 
 from src.config import APP_NAME, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, get_app_icon_path
 from src.database.db import LibraryDatabase
-from src.library.models import VideoRecord, format_display_filename
-from src.library.scanner import LibraryScanner
+from src.library.models import (
+    VideoRecord,
+    format_display_filename,
+    format_display_folder_name,
+    normalize_fs_path,
+)
+from src.library.scanner import LibraryScanner, scan_folder_immediate
 from src.player.adjustments import (
     AUTO_PIP_ON_MINIMIZE_SETTING_KEY,
     BACKGROUND_AUDIO_SETTING_KEY,
@@ -49,7 +54,13 @@ from src.player.smtc import (
 )
 from src.player.subtitles import load_subtitle_style, save_subtitle_style
 from src.services.single_instance import SingleInstanceServer
-from src.ui.dialogs import RenameVideoDialog, RootFoldersDialog
+from src.ui.dialogs import (
+    FolderDropDialog,
+    LibraryStatsDialog,
+    RenameVideoDialog,
+    RootFoldersDialog,
+    WatchLaterDialog,
+)
 from src.ui.folder_detail_view import FolderDetailView
 from src.ui.library_view import LibraryView
 from src.ui.subtitle_dialogs import (
@@ -174,6 +185,7 @@ class MainWindow(QMainWindow):
         self._playlist_index = -1
         self._had_media_playback = False
         self._last_media_action_ts: dict[str, float] = {}
+        self._closing = False
 
         # Sleep Timer state (monotonic deadline avoids clock-drift issues)
         self._sleep_mode: str = ""  # "" | "duration" | "episode"
@@ -238,6 +250,7 @@ class MainWindow(QMainWindow):
 
         self._setup_shortcuts()
         self._set_player_shortcuts_enabled(False)
+        self._on_queue_changed()
         self._update_playlist_nav()
         self._refresh_sleep_timer_ui()
         self._smtc = smtc if smtc is not None else SmtcController(parent=self)
@@ -306,6 +319,7 @@ class MainWindow(QMainWindow):
         self.db.folders_changed.connect(self._on_library_changed)
         self.db.video_updated.connect(lambda _vid: self._on_library_changed())
         self.db.roots_changed.connect(self._on_library_changed)
+        self.db.queue_changed.connect(self._on_queue_changed)
 
         self.scanner.scan_started.connect(lambda: self.library_view.set_scan_status(True, 1))
         self.scanner.scan_progress.connect(
@@ -323,6 +337,8 @@ class MainWindow(QMainWindow):
         # Library View
         self.library_view.add_root_requested.connect(self.add_root_folder_dialog)
         self.library_view.manage_roots_requested.connect(self.open_root_folders_dialog)
+        self.library_view.queue_requested.connect(self.open_watch_later_dialog)
+        self.library_view.stats_requested.connect(self.open_stats_dialog)
         self.library_view.settings_requested.connect(self.open_settings_dialog)
         self.library_view.rescan_requested.connect(self.rescan_all_roots)
         self.library_view.open_file_requested.connect(self.open_file_dialog)
@@ -342,6 +358,7 @@ class MainWindow(QMainWindow):
         # Player View
         self.player_view.back_requested.connect(self._on_player_back)
         self.player_view.open_file_requested.connect(self.open_file_dialog)
+        self.player_view.queue_requested.connect(self.open_watch_later_dialog)
         self.player_view.fullscreen_toggle_requested.connect(self.toggle_fullscreen)
         self.player_view.pip_toggle_requested.connect(self.toggle_pip)
         self.player_view.mini_pip_expand_requested.connect(self.show_player_view)
@@ -539,6 +556,14 @@ class MainWindow(QMainWindow):
         if self.folder_view.folder_id is not None:
             self.folder_view.schedule_refresh()
 
+    def _on_queue_changed(self) -> None:
+        count = self.db.get_watch_later_count()
+        self.library_view.update_queue_count(count)
+        self.player_view.update_queue_count(count)
+        if self.folder_view.folder_id is not None:
+            self.folder_view.schedule_refresh()
+        self._update_playlist_nav()
+
     # ------------------------------------------------------------------
     # Window Events
     # ------------------------------------------------------------------
@@ -689,32 +714,45 @@ class MainWindow(QMainWindow):
         if event.mimeData().hasUrls():
             allowed = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
             for url in event.mimeData().urls():
-                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in allowed:
+                if not url.isLocalFile():
+                    continue
+                local = Path(url.toLocalFile())
+                if local.is_dir() or local.suffix.lower() in allowed:
                     event.acceptProposedAction()
                     return
         event.ignore()
 
     def dropEvent(self, event: QDropEvent) -> None:
+        folder_paths: list[str] = []
         video_paths: list[str] = []
         sub_paths: list[str] = []
         for url in event.mimeData().urls():
             if not url.isLocalFile():
                 continue
             path = url.toLocalFile()
-            ext = Path(path).suffix.lower()
+            target = Path(path)
+            if target.is_dir():
+                folder_paths.append(path)
+                continue
+            ext = target.suffix.lower()
             if ext in VIDEO_EXTENSIONS:
                 video_paths.append(path)
             elif ext in SUBTITLE_EXTENSIONS:
                 sub_paths.append(path)
 
-        if not video_paths and not sub_paths:
+        if not folder_paths and not video_paths and not sub_paths:
             event.ignore()
             return
 
         if video_paths:
-            self.play_file(video_paths[0])
+            self._play_dropped_video(video_paths[0])
             for idx, sub_path in enumerate(sub_paths):
                 self.player_view.load_external_subtitle(sub_path, select=(idx == 0))
+            event.acceptProposedAction()
+            return
+
+        if folder_paths:
+            self._handle_dropped_folder(folder_paths[0])
             event.acceptProposedAction()
             return
 
@@ -732,6 +770,51 @@ class MainWindow(QMainWindow):
         for idx, sub_path in enumerate(sub_paths):
             self.player_view.load_external_subtitle(sub_path, select=(idx == 0))
         event.acceptProposedAction()
+
+    def _play_dropped_video(self, path: str) -> None:
+        target = Path(path)
+        if not target.is_file():
+            self._on_player_error(f"File not found:\n{path}")
+            return
+        resolved = str(target.resolve())
+        if self.player_view.is_screen_locked:
+            self.player_view.set_screen_locked(False)
+        existing = self.db.get_video_by_path(resolved)
+        if existing is None:
+            self.db.register_external_video(resolved)
+        self.scanner.scan_single_folder(str(target.parent))
+        self.play_file(resolved)
+        self.player_view.show_overlays()
+
+    def _prompt_dropped_folder_action(self, folder_path: str) -> str:
+        dlg = FolderDropDialog(folder_path, parent=self)
+        if dlg.exec() == FolderDropDialog.DialogCode.Accepted:
+            return dlg.choice
+        return ""
+
+    def _handle_dropped_folder(self, folder_path: str) -> None:
+        norm_folder = normalize_fs_path(folder_path)
+        if not os.path.isdir(norm_folder):
+            return
+        action = self._prompt_dropped_folder_action(norm_folder)
+        if action == FolderDropDialog.ACTION_ADD_ROOT:
+            self.add_root_folder(norm_folder)
+            if self.stack.currentIndex() != self.PAGE_LIBRARY:
+                self.show_library_view()
+        elif action == FolderDropDialog.ACTION_OPEN:
+            discovered = scan_folder_immediate(norm_folder)
+            if not discovered:
+                QMessageBox.information(
+                    self,
+                    APP_NAME,
+                    "No supported video files were found directly in this folder.\n\n"
+                    "Try adding it as a Library root folder to scan nested subfolders.",
+                )
+                return
+            self.db.apply_single_folder_results(norm_folder, discovered)
+            folder = self.db.get_folder_by_path(norm_folder)
+            if folder is not None:
+                self.show_folder_view(folder.id)
 
     # ------------------------------------------------------------------
     # Root Folder Actions
@@ -756,6 +839,26 @@ class MainWindow(QMainWindow):
         )
         dlg.exec()
 
+    def open_watch_later_dialog(self) -> None:
+        dlg = WatchLaterDialog(
+            db=self.db,
+            on_play_video=self._play_queued_video,
+            parent=self,
+        )
+        dlg.exec()
+
+    def open_stats_dialog(self) -> None:
+        dlg = LibraryStatsDialog(
+            db=self.db,
+            include_hidden=self.library_view._show_hidden,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _play_queued_video(self, video: VideoRecord) -> None:
+        fresh = self.db.get_video_by_id(video.id) or video
+        self.play_file(fresh.path)
+
     def open_settings_dialog(self) -> None:
         dlg = SettingsDialog(
             db=self.db,
@@ -769,6 +872,7 @@ class MainWindow(QMainWindow):
             self._auto_pip_on_minimize = (
                 self.db.get_setting(AUTO_PIP_ON_MINIMIZE_SETTING_KEY, "1") != "0"
             )
+            self.library_view.refresh()
 
     def open_subtitle_style_dialog(self) -> None:
         c = self.player_view.controller
@@ -812,6 +916,8 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def rescan_all_roots(self) -> None:
+        if self._closing:
+            return
         roots = [r.path for r in self.db.get_root_folders()]
         if roots:
             self.scanner.scan_all(roots)
@@ -996,7 +1102,9 @@ class MainWindow(QMainWindow):
         self.folder_view.open_folder(folder_id)
         self.stack.setCurrentIndex(self.PAGE_FOLDER)
         folder = self.db.get_folder_by_id(folder_id)
-        self.setWindowTitle(f"{folder.name} — {APP_NAME}" if folder else APP_NAME)
+        self.setWindowTitle(
+            f"{format_display_folder_name(folder.name)} — {APP_NAME}" if folder else APP_NAME
+        )
         if self._in_mini_pip:
             self.player_view.raise_()
             self.player_view.sync_overlay_geometry()
@@ -1158,23 +1266,54 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{format_display_filename(path)} — {APP_NAME}")
         self.library_view.return_btn.setVisible(True)
 
+    def _lookup_queue_advance(self, current_path: str | None) -> tuple[bool, int | None, VideoRecord | None]:
+        """Return (is_in_queue, current_video_id, next_valid_queued_video)."""
+        if not current_path:
+            return (False, None, None)
+        cur_video = self.db.get_video_by_path(current_path)
+        if cur_video is None:
+            return (False, None, None)
+        queue = self.db.get_watch_later_queue()
+        idx = next((i for i, v in enumerate(queue) if v.id == cur_video.id), -1)
+        if idx < 0:
+            return (False, cur_video.id, None)
+        for nxt in queue[idx + 1 :]:
+            if Path(nxt.path).is_file():
+                return (True, cur_video.id, nxt)
+        return (True, cur_video.id, None)
+
     def _update_playlist_nav(self) -> None:
         total = len(self._playlist)
         idx = self._playlist_index
         folder_loop = self.player_view.controller.loop_mode == LOOP_FOLDER
+        _in_queue, _cur_vid, next_queued = self._lookup_queue_advance(
+            self.player_view.controller.current_path
+        )
+        has_queue_next = next_queued is not None
         if total <= 0 or idx < 0:
-            self.player_view.set_playlist_nav_state(False, False)
+            self.player_view.set_playlist_nav_state(False, has_queue_next)
             return
         if folder_loop:
             self.player_view.set_playlist_nav_state(True, True)
         else:
-            self.player_view.set_playlist_nav_state(idx > 0, idx + 1 < total)
+            self.player_view.set_playlist_nav_state(idx > 0, (idx + 1 < total) or has_queue_next)
 
     def _on_video_finished(self) -> None:
         if self._sleep_mode == "episode":
             self._trigger_sleep_timer(reason="End of episode")
             return
         loop_mode = self.player_view.controller.loop_mode
+        if self.player_view.autoplay_next and loop_mode != LOOP_SINGLE:
+            in_queue, cur_vid, next_queued = self._lookup_queue_advance(
+                self.player_view.controller.current_path
+            )
+            if in_queue and cur_vid is not None:
+                self.db.remove_from_watch_later(cur_vid)
+                if next_queued is not None:
+                    fresh = self.db.get_video_by_id(next_queued.id) or next_queued
+                    self.play_file(fresh.path, start_seconds=0.0)
+                    return
+                # Queue finished: fall through to normal folder auto-next / loop-folder
         if loop_mode == LOOP_FOLDER and self._playlist and self._playlist_index >= 0:
             next_idx = (self._playlist_index + 1) % len(self._playlist)
             self._playlist_index = next_idx
@@ -1190,6 +1329,13 @@ class MainWindow(QMainWindow):
             self.play_next_in_playlist()
 
     def play_next_in_playlist(self) -> None:
+        in_queue, _cur_vid, next_queued = self._lookup_queue_advance(
+            self.player_view.controller.current_path
+        )
+        if in_queue and next_queued is not None:
+            fresh = self.db.get_video_by_id(next_queued.id) or next_queued
+            self.play_file(fresh.path, start_seconds=0.0)
+            return
         if not self._playlist or self._playlist_index < 0:
             return
         folder_loop = self.player_view.controller.loop_mode == LOOP_FOLDER
@@ -1457,6 +1603,7 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, APP_NAME, message)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._closing = True
         self._sleep_timer.stop()
         self._volume_save_timer.stop()
         self._video_adj_save_timer.stop()

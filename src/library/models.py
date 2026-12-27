@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 
 from src.config import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS
 
 WATCHED_THRESHOLD = 0.90
+CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY = "continue_watching_group_by_folder"
 
 _KNOWN_MEDIA_EXTS = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
 _SPACE_RE = re.compile(r"\s+")
@@ -24,21 +25,38 @@ _NXNN_RE = re.compile(
     r"(?:^|[\s._\-\[\(])(?P<season>\d{1,2})x(?P<episode>\d{2,3})(?=$|[\s._\-\]\)])",
     re.IGNORECASE,
 )
+_SEASON_RANGE_RE = re.compile(
+    r"(?:^|[\s._\-\[\(])(?:Seasons?\s+)?S(?P<s_start>\d{1,2})\s*(?:[\-–—]|to)\s*S?(?P<s_end>\d{1,2})(?=$|[\s._\-\]\)])"
+    r"|(?:^|[\s._\-\[\(])Seasons?\s+(?P<ws_start>\d{1,2})\s*(?:[\-–—]|to)\s*(?P<ws_end>\d{1,2})(?=$|[\s._\-\]\)])",
+    re.IGNORECASE,
+)
+_SEASON_WORD_RE = re.compile(
+    r"(?:^|[\s._\-\[\(])(?:Complete\s+)?Season\s+(?P<season>\d{1,2})(?=$|[\s._\-\]\)])",
+    re.IGNORECASE,
+)
+_SEASON_CODE_RE = re.compile(
+    r"(?:^|[\s._\-\[\(])S(?P<season>\d{1,2})(?![Ee]\d)(?=$|[\s._\-\]\)])",
+    re.IGNORECASE,
+)
+_FOLDER_NOISE_SUFFIX_RE = re.compile(
+    r"^(?:complete(?:\s+series|\s+season)?|full\s+season|ita|eng|esp|spa|fre|fra|ger|deu|jpn|kor|chi|"
+    r"rus|por|multi|dual|sub|dub|remastered|uncut|directors?\s+cut|special\s+edition|"
+    r"[\s\-–—/,&+])+$",
+    re.IGNORECASE,
+)
 _YEAR_PAREN_RE = re.compile(r"\(\s*(?P<year>(?:19|20)\d{2})\s*\)")
 _YEAR_TRAIL_RE = re.compile(r"(?<=\S)\s+(?P<year>(?:19|20)\d{2})(?=$|\s+[\-–—]|\s*\(|\s*\[|\s)")
-_PROTECTED_TOKENS = (
-    ("H.264", "H\x00264"),
-    ("h.264", "H\x00264"),
-    ("H.265", "H\x00265"),
-    ("h.265", "H\x00265"),
-    ("x.264", "x\x00264"),
-    ("x.265", "x\x00265"),
-    ("DDP5.1", "DDP5\x001"),
-    ("DD+5.1", "DD+5\x001"),
-    ("DD5.1", "DD5\x001"),
-    ("7.1", "7\x001"),
-    ("5.1", "5\x001"),
-    ("2.0", "2\x000"),
+_PROTECTED_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (re.compile(r"\bH\.264\b", re.IGNORECASE), "H\x00264", "H.264"),
+    (re.compile(r"\bH\.265\b", re.IGNORECASE), "H\x00265", "H.265"),
+    (re.compile(r"\bx\.264\b", re.IGNORECASE), "x\x00264", "x.264"),
+    (re.compile(r"\bx\.265\b", re.IGNORECASE), "x\x00265", "x.265"),
+    (re.compile(r"\bDDP5\.1\b", re.IGNORECASE), "DDP5\x001", "DDP5.1"),
+    (re.compile(r"\bDD\+5\.1\b", re.IGNORECASE), "DD+5\x001", "DD+5.1"),
+    (re.compile(r"\bDD5\.1\b", re.IGNORECASE), "DD5\x001", "DD5.1"),
+    (re.compile(r"(?<![\w])7\.1(?![\d])"), "7\x001", "7.1"),
+    (re.compile(r"(?<![\w])5\.1(?![\d])"), "5\x001", "5.1"),
+    (re.compile(r"(?<![\w])2\.0(?![\d])"), "2\x000", "2.0"),
 )
 _METADATA_START_RE = re.compile(
     r"(?:^|[\s\-–—(\[])(?P<token>"
@@ -118,6 +136,18 @@ class FormattedMediaTitle:
     raw_filename: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class FormattedFolderTitle:
+    """Non-destructive display representation parsed from a raw folder name."""
+
+    display_title: str
+    base_title: str = ""
+    season_label: str = ""
+    season_number: int | None = None
+    badges: tuple[str, ...] = ()
+    raw_name: str = ""
+
+
 def _strip_media_extension(name: str) -> str:
     p = Path(name)
     if p.suffix.lower() in _KNOWN_MEDIA_EXTS:
@@ -127,11 +157,10 @@ def _strip_media_extension(name: str) -> str:
 
 def _normalize_separators(text: str) -> str:
     out = text
-    for raw, sentinel in _PROTECTED_TOKENS:
-        out = out.replace(raw, sentinel)
+    for pattern, sentinel, _canonical in _PROTECTED_TOKEN_PATTERNS:
+        out = pattern.sub(sentinel, out)
     out = out.replace(".", " ").replace("_", " ")
-    for raw, sentinel in _PROTECTED_TOKENS:
-        canonical = raw.upper() if raw.startswith("h.") else raw
+    for _pattern, sentinel, canonical in _PROTECTED_TOKEN_PATTERNS:
         out = out.replace(sentinel, canonical)
     return _SPACE_RE.sub(" ", out).strip()
 
@@ -343,6 +372,187 @@ def format_display_filename(filename_or_path: str | Path) -> str:
     return format_media_filename(filename_or_path).display_title
 
 
+def format_folder_name(folder_name_or_path: str | Path) -> FormattedFolderTitle:
+    """Format a library folder name cleanly for UI display without modifying disk paths.
+
+    Examples:
+        'Peaky.Blinders.S06.1080p.ITA-ENG.BluRay.x265-V3SP4EV3R'
+            -> display_title='Peaky Blinders · Season 6',
+               badges=('1080p', 'BluRay', 'x265')
+        'Breaking.Bad.Season.01.720p.WEB-DL.x264-GROUP'
+            -> display_title='Breaking Bad · Season 1',
+               badges=('720p', 'WEB-DL', 'x264')
+    """
+    raw_str = str(folder_name_or_path).strip()
+    if not raw_str:
+        return FormattedFolderTitle(display_title="", raw_name="")
+    raw_name = Path(raw_str).name or raw_str
+
+    badge_items: list[tuple[int, str]] = []
+    working = _CRC32_TAG_RE.sub(" ", raw_name)
+
+    def _consume_bracket(match: re.Match[str]) -> str:
+        inner = _normalize_separators(match.group(1))
+        found = _extract_badges(inner)
+        if found:
+            badge_items.extend(found)
+            return " "
+        return match.group(0)
+
+    if _LEADING_GROUP_RE.match(working):
+        without_lead = _LEADING_GROUP_RE.sub("", working, count=1)
+        if without_lead.strip():
+            lead_match = _LEADING_GROUP_RE.match(working)
+            if lead_match is not None:
+                badge_items.extend(_extract_badges(_normalize_separators(lead_match.group(0))))
+            working = without_lead
+
+    working = _BRACKET_RE.sub(_consume_bracket, working)
+    spaced = _normalize_separators(working)
+
+    def _consume_meta_paren(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        if re.fullmatch(r"(?:19|20)\d{2}", inner):
+            return match.group(0)
+        found = _extract_badges(inner)
+        if found:
+            badge_items.extend(found)
+            return " "
+        return match.group(0)
+
+    spaced = re.sub(r"\(([^()]+)\)", _consume_meta_paren, spaced)
+    spaced = _SPACE_RE.sub(" ", spaced).strip()
+
+    # Check single-episode folder names (e.g. 'Show.S01E02.1080p.WEB-DL')
+    ep_match = _SXXEXX_RE.search(spaced) or _NXNN_RE.search(spaced)
+    if ep_match is not None:
+        ep_fmt = format_media_filename(raw_name)
+        season_num = int(ep_match.group("season"))
+        return FormattedFolderTitle(
+            display_title=ep_fmt.display_title,
+            base_title=ep_fmt.show_title,
+            season_label=ep_fmt.episode_code,
+            season_number=season_num,
+            badges=ep_fmt.badges,
+            raw_name=raw_name,
+        )
+
+    base_title = ""
+    season_label = ""
+    season_number: int | None = None
+    year_badge = ""
+    extra_suffix = ""
+
+    # Detect season range (S01-S05 / Seasons 1-5), word (Season 6), or code (S06)
+    range_match = _SEASON_RANGE_RE.search(spaced)
+    word_match = None if range_match is not None else _SEASON_WORD_RE.search(spaced)
+    code_match = None if (range_match is not None or word_match is not None) else _SEASON_CODE_RE.search(spaced)
+    season_match = range_match or word_match or code_match
+
+    if season_match is not None:
+        if range_match is not None:
+            g = range_match.groupdict()
+            s1 = int(g["s_start"] or g["ws_start"])
+            s2 = int(g["s_end"] or g["ws_end"])
+            season_label = f"Seasons {s1}–{s2}" if s1 != s2 else f"Season {s1}"
+            season_number = s1
+        else:
+            s_num = int(season_match.group("season"))
+            season_label = f"Season {s_num}"
+            season_number = s_num
+
+        prefix = spaced[: season_match.start()].strip()
+        suffix = spaced[season_match.end() :].strip()
+
+        # Trim trailing 'Complete' left before 'Season 6'
+        prefix = re.sub(r"(?:^|\s)complete$", "", prefix, flags=re.IGNORECASE).strip()
+
+        ym = _YEAR_PAREN_RE.search(prefix)
+        if ym is not None:
+            year_badge = ym.group("year")
+            prefix = f"{prefix[:ym.start()]} {prefix[ym.end():]}"
+        else:
+            ym_tail = _YEAR_TRAIL_RE.search(prefix)
+            if ym_tail is not None and prefix[: ym_tail.start()].strip():
+                year_badge = ym_tail.group("year")
+                prefix = prefix[: ym_tail.start()]
+
+        p_meta = _METADATA_START_RE.search(prefix)
+        if p_meta is not None and prefix[: p_meta.start()].strip():
+            badge_items.extend(_extract_badges(prefix[p_meta.start() :]))
+            prefix = prefix[: p_meta.start()]
+
+        meta_match = _METADATA_START_RE.search(suffix)
+        if meta_match is not None:
+            badge_items.extend(_extract_badges(suffix[meta_match.start() :]))
+            suffix = suffix[: meta_match.start()]
+        else:
+            badge_items.extend(_extract_badges(suffix))
+
+        base_title = _strip_edge_punctuation(prefix)
+        cleaned_suffix = _strip_edge_punctuation(suffix)
+        if cleaned_suffix and not _FOLDER_NOISE_SUFFIX_RE.fullmatch(cleaned_suffix):
+            extra_suffix = cleaned_suffix
+    else:
+        meta_match = _METADATA_START_RE.search(spaced)
+        head = spaced
+        if meta_match is not None:
+            badge_items.extend(_extract_badges(spaced[meta_match.start() :]))
+            head = spaced[: meta_match.start()]
+
+        ym = _YEAR_PAREN_RE.search(head)
+        if ym is not None and f"{head[:ym.start()]}{head[ym.end():]}".strip():
+            year_badge = ym.group("year")
+            head = f"{head[:ym.start()]} {head[ym.end():]}"
+        else:
+            ym_tail = _YEAR_TRAIL_RE.search(head)
+            if ym_tail is not None and head[: ym_tail.start()].strip():
+                year_badge = ym_tail.group("year")
+                head = head[: ym_tail.start()]
+
+        base_title = _strip_edge_punctuation(head)
+
+    if year_badge:
+        badge_items.append((5, year_badge))
+
+    ordered_badges: list[str] = []
+    seen_labels: set[str] = set()
+    for _order, label in sorted(badge_items, key=lambda item: item[0]):
+        key = label.casefold()
+        if key not in seen_labels:
+            seen_labels.add(key)
+            ordered_badges.append(label)
+
+    if season_label:
+        if base_title and extra_suffix:
+            display = f"{base_title} · {season_label} — {extra_suffix}"
+        elif base_title:
+            display = f"{base_title} · {season_label}"
+        elif extra_suffix:
+            display = f"{season_label} — {extra_suffix}"
+        else:
+            display = season_label
+    else:
+        display = base_title
+
+    if not display:
+        display = _normalize_separators(raw_name) or raw_name
+
+    return FormattedFolderTitle(
+        display_title=display,
+        base_title=base_title,
+        season_label=season_label,
+        season_number=season_number,
+        badges=tuple(ordered_badges),
+        raw_name=raw_name,
+    )
+
+
+def format_display_folder_name(folder_name_or_path: str | Path) -> str:
+    """Return just the cleaned display title for a folder name or path."""
+    return format_folder_name(folder_name_or_path).display_title
+
+
 def filter_display_badges(
     parsed_badges: tuple[str, ...],
     db_resolution_badge: str = "",
@@ -375,6 +585,7 @@ class FolderRecord:
     path: str
     name: str
     is_hidden: bool = False
+    is_pinned: bool = False
     last_played_video_id: int | None = None
     last_played_at: int | None = None
     # Aggregated fields populated by queries
@@ -388,6 +599,30 @@ class FolderRecord:
     last_played_position_ms: int = 0
     last_played_duration_ms: int = 0
     last_played_is_watched: bool = False
+
+
+@dataclass(slots=True)
+class FolderWatchStat:
+    folder_id: int
+    folder_name: str
+    folder_path: str
+    video_count: int
+    watched_count: int
+    watched_ms: int
+    total_duration_ms: int
+    is_pinned: bool = False
+
+
+@dataclass(slots=True)
+class LibraryStats:
+    total_watched_ms: int = 0
+    completed_videos: int = 0
+    total_videos: int = 0
+    active_folders: int = 0
+    total_folders: int = 0
+    in_progress_videos: int = 0
+    total_duration_ms: int = 0
+    top_folders: list[FolderWatchStat] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -461,6 +696,14 @@ def format_total_duration_ms(ms: int | None) -> str:
     if minutes > 0:
         return f"{minutes}m"
     return f"{secs}s"
+
+
+def format_hours_watched(ms: int | None) -> str:
+    """Format cumulative watched milliseconds as decimal hours (e.g. '12.4 hrs')."""
+    if not ms or ms <= 0:
+        return "0.0 hrs"
+    hours = ms / 3_600_000.0
+    return f"{hours:.1f} hrs"
 
 
 def format_file_size(size_bytes: int | None) -> str:

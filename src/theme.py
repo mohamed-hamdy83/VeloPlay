@@ -92,6 +92,17 @@ QFrame#mediaCard[watched="true"]:hover {{
     border: 1px solid #333A46;
 }}
 
+QFrame#mediaCard[pinned="true"] {{
+    background-color: #1D2129;
+    border: 1px solid rgba(245, 166, 35, 0.55);
+    border-radius: 8px;
+}}
+
+QFrame#mediaCard[pinned="true"]:hover {{
+    background-color: #252A34;
+    border: 1px solid rgba(245, 166, 35, 0.85);
+}}
+
 QFrame#mediaCard[hiddenItem="true"] {{
     background-color: #15171C;
     border: 1px dashed #3A414E;
@@ -364,6 +375,44 @@ QLabel#badgeHidden {{
     padding: 1px 6px;
     font-size: 10px;
     font-weight: 700;
+}}
+
+QLabel#badgePinned {{
+    background-color: rgba(245, 166, 35, 0.20);
+    color: #FFD27D;
+    border: 1px solid rgba(245, 166, 35, 0.60);
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}}
+
+QLabel#statValue {{
+    font-size: 24px;
+    font-weight: 700;
+    color: {TEXT_PRIMARY};
+    background: transparent;
+}}
+
+QPushButton#headerBtn {{
+    background-color: {BG_ELEVATED};
+    color: {TEXT_PRIMARY};
+    border: 1px solid {BORDER_COLOR};
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+QPushButton#headerBtn:hover {{
+    background-color: {BG_HOVER};
+    border-color: #3A414E;
+}}
+
+QPushButton#headerBtn:checked {{
+    background-color: rgba(0, 120, 212, 0.25);
+    border-color: {ACCENT_BLUE_LIGHT};
+    color: #FFFFFF;
 }}
 
 QLabel#scanBadge {{

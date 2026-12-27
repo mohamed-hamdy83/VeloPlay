@@ -175,6 +175,7 @@ class PlayerView(QWidget):
 
     back_requested = Signal()
     open_file_requested = Signal()
+    queue_requested = Signal()
     fullscreen_toggle_requested = Signal()
     pip_toggle_requested = Signal()
     mini_pip_expand_requested = Signal()
@@ -243,6 +244,7 @@ class PlayerView(QWidget):
         self._back_btn: QPushButton | None = None
         self._title_label: QLabel | None = None
         self._autoplay_btn: QPushButton | None = None
+        self._queue_btn: QPushButton | None = None
         self._open_btn: QPushButton | None = None
         self._hw_btn: QPushButton | None = None
         self._sleep_btn: QPushButton | None = None
@@ -372,6 +374,12 @@ class PlayerView(QWidget):
         )
         autoplay_btn.toggled.connect(self._on_autoplay_toggled)
 
+        queue_btn = self._make_overlay_btn(
+            "Queue",
+            "Watch Later / Up Next Queue",
+        )
+        queue_btn.clicked.connect(self.queue_requested.emit)
+
         open_btn = self._make_overlay_btn("Open", "Open video file (Ctrl+O)")
         open_btn.clicked.connect(self.open_file_requested.emit)
 
@@ -413,6 +421,7 @@ class PlayerView(QWidget):
         top_layout.addWidget(back_btn)
         top_layout.addWidget(title_label, 1)
         top_layout.addWidget(autoplay_btn)
+        top_layout.addWidget(queue_btn)
         top_layout.addWidget(open_btn)
         top_layout.addWidget(hw_btn)
         top_layout.addWidget(sleep_btn)
@@ -611,6 +620,7 @@ class PlayerView(QWidget):
         self._back_btn = back_btn
         self._title_label = title_label
         self._autoplay_btn = autoplay_btn
+        self._queue_btn = queue_btn
         self._open_btn = open_btn
         self._hw_btn = hw_btn
         self._sleep_btn = sleep_btn
@@ -722,6 +732,15 @@ class PlayerView(QWidget):
             self._prev_btn.setEnabled(has_prev)
         if self._next_btn is not None:
             self._next_btn.setEnabled(has_next)
+
+    def update_queue_count(self, count: int) -> None:
+        if self._queue_btn is not None:
+            self._queue_btn.setText(f"Q:{count}" if count > 0 else "Queue")
+            self._queue_btn.setProperty("activeState", count > 0)
+            self._queue_btn.setToolTip(
+                f"Watch Later Queue ({count} queued)" if count > 0 else "Watch Later / Up Next Queue"
+            )
+            _repolish(self._queue_btn)
 
     def ensure_initialized(self) -> None:
         if not self.controller.is_initialized:
@@ -894,7 +913,7 @@ class PlayerView(QWidget):
                 self._bottom_outer.setSpacing(6)
 
         # Top bar compact vs full controls
-        for w in (self._back_btn, self._autoplay_btn, self._open_btn, self._hw_btn, self._sleep_btn, self._lock_btn):
+        for w in (self._back_btn, self._autoplay_btn, self._queue_btn, self._open_btn, self._hw_btn, self._sleep_btn, self._lock_btn):
             if w is not None:
                 w.setVisible(not enabled)
         if self._pip_close_btn is not None:

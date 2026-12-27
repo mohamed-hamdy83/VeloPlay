@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.database.db import LibraryDatabase
-from src.library.models import VideoRecord, format_total_duration_ms
+from src.library.models import VideoRecord, format_folder_name, format_total_duration_ms
 from src.ui.library_cards import VideoCard
 from src.ui.library_view import _ResponsiveCardsHost
 
@@ -83,13 +83,24 @@ class FolderDetailView(QWidget):
 
         title_col = QVBoxLayout()
         title_col.setContentsMargins(0, 6, 0, 6)
-        title_col.setSpacing(1)
+        title_col.setSpacing(2)
+        title_top_row = QHBoxLayout()
+        title_top_row.setContentsMargins(0, 0, 0, 0)
+        title_top_row.setSpacing(6)
         self.folder_title = QLabel("Folder")
         self.folder_title.setObjectName("appTitle")
+        self.folder_badges_host = QWidget()
+        self.folder_badges_host.setStyleSheet("background: transparent;")
+        self.folder_badges_row = QHBoxLayout(self.folder_badges_host)
+        self.folder_badges_row.setContentsMargins(0, 0, 0, 0)
+        self.folder_badges_row.setSpacing(4)
+        title_top_row.addWidget(self.folder_title)
+        title_top_row.addWidget(self.folder_badges_host)
+        title_top_row.addStretch(1)
         self.folder_subtitle = QLabel("")
         self.folder_subtitle.setObjectName("tinyMuted")
         self.folder_subtitle.setMaximumWidth(520)
-        title_col.addWidget(self.folder_title)
+        title_col.addLayout(title_top_row)
         title_col.addWidget(self.folder_subtitle)
 
         self.search_input = QLineEdit()
@@ -215,7 +226,23 @@ class FolderDetailView(QWidget):
             self.back_requested.emit()
             return
 
-        self.folder_title.setText(folder.name)
+        formatted = format_folder_name(folder.name)
+        self.folder_title.setText(formatted.display_title)
+        self.folder_title.setToolTip(f"{folder.name}\n{folder.path}")
+        while self.folder_badges_row.count():
+            item = self.folder_badges_row.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        if folder.is_pinned:
+            pin_lbl = QLabel("PINNED")
+            pin_lbl.setObjectName("badgePinned")
+            self.folder_badges_row.addWidget(pin_lbl)
+        for badge_text in formatted.badges[:4]:
+            b_lbl = QLabel(badge_text)
+            b_lbl.setObjectName("badgeMeta")
+            self.folder_badges_row.addWidget(b_lbl)
         count_txt = "1 video" if folder.video_count == 1 else f"{folder.video_count} videos"
         raw_sub = (
             f"{count_txt}  •  {format_total_duration_ms(folder.total_duration_ms)}  •  "
@@ -256,17 +283,30 @@ class FolderDetailView(QWidget):
 
         self.empty_lbl.setVisible(False)
         is_list = self._view_mode == "list"
+        queued_ids = self._db.get_watch_later_video_ids()
         cards: list[QWidget] = []
         for video in videos:
             is_lp = folder.last_played_video_id == video.id
-            card = VideoCard(video=video, is_list_mode=is_list, is_last_played=is_lp)
+            card = VideoCard(
+                video=video,
+                is_list_mode=is_list,
+                is_last_played=is_lp,
+                in_queue=(video.id in queued_ids),
+            )
             card.play_requested.connect(self._on_play_video)
             card.toggle_watched_requested.connect(lambda v, w: self._db.set_video_watched(v.id, w))
+            card.toggle_watch_later_requested.connect(self._on_toggle_watch_later)
             card.rename_requested.connect(self.rename_video_requested.emit)
             card.delete_requested.connect(self.delete_video_requested.emit)
             card.explorer_requested.connect(lambda v: self.explorer_requested.emit(v.path))
             cards.append(card)
         self.videos_host.set_cards(cards, is_list_mode=is_list)
+
+    def _on_toggle_watch_later(self, video: VideoRecord, add: bool) -> None:
+        if add:
+            self._db.add_to_watch_later(video.id)
+        else:
+            self._db.remove_from_watch_later(video.id)
 
     def _on_play_video(self, video: VideoRecord, resume: bool) -> None:
         self.play_video_requested.emit(video, resume, list(self._current_videos))
