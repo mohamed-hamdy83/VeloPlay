@@ -1,0 +1,1477 @@
+"""Main application window wiring LibraryDatabase, LibraryScanner, Views, and Player."""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+import sys
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QMainWindow,
+    QMessageBox,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+from send2trash import send2trash
+
+from src.config import APP_NAME, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, get_app_icon_path
+from src.database.db import LibraryDatabase
+from src.library.models import VideoRecord, format_display_filename
+from src.library.scanner import LibraryScanner
+from src.player.adjustments import (
+    AUTO_PIP_ON_MINIMIZE_SETTING_KEY,
+    BACKGROUND_AUDIO_SETTING_KEY,
+    AudioEqualizer,
+    VideoAdjustments,
+    load_audio_equalizer,
+    load_video_adjustments,
+    save_audio_equalizer,
+    save_video_adjustments,
+)
+from src.player.mpv_widget import DELAY_STEP_MS, LOOP_FOLDER, LOOP_OFF, LOOP_SINGLE, SPEED_STEP
+from src.player.player_view import PlayerView
+from src.player.smtc import (
+    MEDIA_ACTION_DEBOUNCE_SEC,
+    STATUS_CLOSED,
+    STATUS_PAUSED,
+    STATUS_PLAYING,
+    STATUS_STOPPED,
+    SmtcController,
+)
+from src.player.subtitles import load_subtitle_style, save_subtitle_style
+from src.services.single_instance import SingleInstanceServer
+from src.ui.dialogs import RenameVideoDialog, RootFoldersDialog
+from src.ui.folder_detail_view import FolderDetailView
+from src.ui.library_view import LibraryView
+from src.ui.subtitle_dialogs import (
+    OpenSubtitlesDialog,
+    SettingsDialog,
+    SubtitleStyleDialog,
+)
+from src.win32_utils import apply_dark_titlebar, bring_window_to_front, open_in_explorer
+
+log = logging.getLogger(__name__)
+
+# Win32 WM_NCHITTEST constants for borderless PiP edge/corner resizing
+_WM_NCHITTEST = 0x0084
+_HTLEFT = 10
+_HTRIGHT = 11
+_HTTOP = 12
+_HTTOPLEFT = 13
+_HTTOPRIGHT = 14
+_HTBOTTOM = 15
+_HTBOTTOMLEFT = 16
+_HTBOTTOMRIGHT = 17
+_PIP_RESIZE_BORDER = 6
+
+# Win32 WM_APPCOMMAND media constants (fallback when SMTC is unavailable)
+_WM_APPCOMMAND = 0x0319
+_APPCOMMAND_MASK = 0x0FFF
+_APPCOMMAND_MEDIA_MAP: dict[int, str] = {
+    11: "next",      # APPCOMMAND_MEDIA_NEXTTRACK
+    12: "previous",  # APPCOMMAND_MEDIA_PREVIOUSTRACK
+    13: "stop",      # APPCOMMAND_MEDIA_STOP
+    14: "toggle",    # APPCOMMAND_MEDIA_PLAY_PAUSE
+    46: "play",      # APPCOMMAND_MEDIA_PLAY
+    47: "pause",     # APPCOMMAND_MEDIA_PAUSE
+}
+_QT_MEDIA_KEY_MAP: dict[Qt.Key, str] = {
+    Qt.Key.Key_MediaTogglePlayPause: "toggle",
+    Qt.Key.Key_MediaPlay: "play",
+    Qt.Key.Key_MediaPause: "pause",
+    Qt.Key.Key_MediaNext: "next",
+    Qt.Key.Key_MediaPrevious: "previous",
+    Qt.Key.Key_MediaStop: "stop",
+}
+_PIP_DEFAULT_W = 480
+_PIP_DEFAULT_H = 270
+_PIP_MIN_W = 320
+_PIP_MIN_H = 180
+_MINI_PIP_W = 360
+_MINI_PIP_H = 203
+_MINI_PIP_MARGIN = 16
+_MINI_PIP_CLAMP_MARGIN = 8
+_NORMAL_MIN_W = 940
+_NORMAL_MIN_H = 560
+
+
+class _LayeredHost(QWidget):
+    """Central container keeping PlayerView layered over QStackedWidget without reparenting."""
+
+    def __init__(self, on_resized, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._on_resized = on_resized
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._on_resized()
+
+
+def _format_sleep_countdown(seconds: int) -> str:
+    rem = max(0, int(seconds))
+    hours, r = divmod(rem, 3600)
+    mins, secs = divmod(r, 60)
+    if hours > 0:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+class MainWindow(QMainWindow):
+    """Top-level window hosting Library View, Folder Detail View, and Player View."""
+
+    PAGE_LIBRARY = 0
+    PAGE_FOLDER = 1
+    PAGE_PLAYER = 2
+
+    def __init__(
+        self,
+        initial_video: str | None = None,
+        db_path: Path | str | None = None,
+        thumbs_dir: Path | None = None,
+        ipc_server: SingleInstanceServer | None = None,
+        smtc: SmtcController | None = None,
+    ) -> None:
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        icon_path = get_app_icon_path()
+        self._app_icon = QIcon(str(icon_path)) if icon_path is not None else QIcon()
+        if not self._app_icon.isNull():
+            self.setWindowIcon(self._app_icon)
+        self.resize(1280, 780)
+        self.setMinimumSize(_NORMAL_MIN_W, _NORMAL_MIN_H)
+        self.setAcceptDrops(True)
+
+        self._initial_video = initial_video
+        self._ipc_server = ipc_server
+        self._is_fullscreen = False
+        self._is_pip = False
+        self._in_mini_pip = False
+        self._mini_pip_pos: QPoint | None = None
+        self._toggling_pip = False
+        self._entering_auto_pip = False
+        self._normal_window_flags = self.windowFlags()
+        self._last_normal_geometry: QRect | None = None
+        self._pre_pip_geometry: QRect | None = None
+        self._pre_pip_maximized = False
+        self._last_pip_geometry: QRect | None = None
+        self._background_audio_enabled = False
+        self._auto_pip_on_minimize = True
+        self._was_minimized = False
+        self._paused_for_minimize = False
+        self._global_shortcuts: list[QShortcut] = []
+        self._player_shortcuts: list[QShortcut] = []
+        self._return_page = self.PAGE_LIBRARY
+        self._playlist: list[VideoRecord] = []
+        self._playlist_index = -1
+        self._had_media_playback = False
+        self._last_media_action_ts: dict[str, float] = {}
+
+        # Sleep Timer state (monotonic deadline avoids clock-drift issues)
+        self._sleep_mode: str = ""  # "" | "duration" | "episode"
+        self._sleep_action: str = "pause"  # "pause" | "close"
+        self._sleep_deadline: float | None = None
+        self._sleep_preset_minutes: int | None = None
+        self._sleep_timer = QTimer(self)
+        self._sleep_timer.setInterval(1000)
+        self._sleep_timer.timeout.connect(self._on_sleep_timer_tick)
+
+        # Core services: main-thread SQLite DB + background QThreadPool scanner
+        self.db = LibraryDatabase(db_path=db_path, parent=self)
+        self.scanner = LibraryScanner(thumbs_dir=thumbs_dir, parent=self)
+        self._connect_db_and_scanner()
+
+        # Debounce rapid slider persistence so dragging never hammers SQLite
+        self._pending_volume: float | None = None
+        self._volume_save_timer = QTimer(self)
+        self._volume_save_timer.setSingleShot(True)
+        self._volume_save_timer.setInterval(400)
+        self._volume_save_timer.timeout.connect(self._flush_volume_setting)
+
+        self._pending_video_adj: VideoAdjustments | None = None
+        self._video_adj_save_timer = QTimer(self)
+        self._video_adj_save_timer.setSingleShot(True)
+        self._video_adj_save_timer.setInterval(250)
+        self._video_adj_save_timer.timeout.connect(self._flush_video_adj_setting)
+
+        self._pending_eq: AudioEqualizer | None = None
+        self._eq_save_timer = QTimer(self)
+        self._eq_save_timer.setSingleShot(True)
+        self._eq_save_timer.setInterval(250)
+        self._eq_save_timer.timeout.connect(self._flush_eq_setting)
+
+        # Layered central host keeps PlayerView parented inside MainWindow permanently
+        # so switching between Full Player View and Library Mini-PiP never recreates the HWND.
+        self._central_host = _LayeredHost(self._sync_player_view_geometry, self)
+        self.setCentralWidget(self._central_host)
+
+        host_layout = QVBoxLayout(self._central_host)
+        host_layout.setContentsMargins(0, 0, 0, 0)
+        host_layout.setSpacing(0)
+
+        self.stack = QStackedWidget(self._central_host)
+        host_layout.addWidget(self.stack)
+
+        self.library_view = LibraryView(self.db, self.stack)
+        self.folder_view = FolderDetailView(self.db, self.stack)
+        self._player_slot = QWidget(self.stack)
+        self._player_slot.setStyleSheet("background-color: #000000;")
+
+        self.stack.addWidget(self.library_view)  # PAGE_LIBRARY (0)
+        self.stack.addWidget(self.folder_view)   # PAGE_FOLDER (1)
+        self.stack.addWidget(self._player_slot)  # PAGE_PLAYER (2)
+
+        self.player_view = PlayerView(self._central_host, thumbs_dir=thumbs_dir)
+        self.player_view.hide()
+        self._load_player_defaults()
+        self.player_view.attach_overlays(self)
+
+        self._connect_views()
+
+        self._setup_shortcuts()
+        self._set_player_shortcuts_enabled(False)
+        self._update_playlist_nav()
+        self._refresh_sleep_timer_ui()
+        self._smtc = smtc if smtc is not None else SmtcController(parent=self)
+        self._connect_smtc()
+        self._connect_ipc_server()
+        self.library_view.refresh()
+
+    def _load_player_defaults(self) -> None:
+        hwdec_enabled = self.db.get_setting("hwdec_enabled", "1") != "0"
+        autoplay_next = self.db.get_setting("autoplay_next", "1") != "0"
+        self._background_audio_enabled = self.db.get_setting(BACKGROUND_AUDIO_SETTING_KEY, "0") != "0"
+        self._auto_pip_on_minimize = self.db.get_setting(AUTO_PIP_ON_MINIMIZE_SETTING_KEY, "1") != "0"
+        try:
+            saved_vol = float(self.db.get_setting("volume", "100"))
+        except ValueError:
+            saved_vol = 100.0
+        saved_sub_style = load_subtitle_style(self.db)
+        saved_video_adj = load_video_adjustments(self.db)
+        saved_eq = load_audio_equalizer(self.db)
+        self.player_view.configure_defaults(
+            hwdec_enabled=hwdec_enabled,
+            autoplay_next=autoplay_next,
+            volume=saved_vol,
+            subtitle_style=saved_sub_style,
+            video_adjustments=saved_video_adj,
+            audio_equalizer=saved_eq,
+        )
+
+    def _schedule_volume_save(self, volume: float) -> None:
+        self._pending_volume = max(0.0, min(200.0, float(volume)))
+        self._volume_save_timer.start()
+
+    def _flush_volume_setting(self) -> None:
+        if self._pending_volume is not None:
+            self.db.set_setting("volume", f"{int(round(self._pending_volume))}")
+            self._pending_volume = None
+
+    def _schedule_video_adj_save(self, adj: VideoAdjustments) -> None:
+        self._pending_video_adj = adj.normalized()
+        self._video_adj_save_timer.start()
+
+    def _flush_video_adj_setting(self) -> None:
+        if self._pending_video_adj is not None:
+            save_video_adjustments(self.db, self._pending_video_adj)
+            self._pending_video_adj = None
+
+    def _schedule_eq_save(self, eq: AudioEqualizer) -> None:
+        self._pending_eq = eq.normalized()
+        self._eq_save_timer.start()
+
+    def _flush_eq_setting(self) -> None:
+        if self._pending_eq is not None:
+            save_audio_equalizer(self.db, self._pending_eq)
+            self._pending_eq = None
+
+    def _connect_db_and_scanner(self) -> None:
+        # All DB writes routed strictly through Qt signals/slots on the main thread
+        self.scanner.scan_results_ready.connect(self.db.apply_scan_results)
+        self.scanner.single_folder_results_ready.connect(self.db.apply_single_folder_results)
+        self.scanner.metadata_ready.connect(self.db.on_metadata_ready)
+        self.scanner.thumbnail_ready.connect(self.db.on_thumbnail_ready)
+        self.db.metadata_needed.connect(self.scanner.queue_metadata)
+
+        # UI refresh signals
+        self.db.library_changed.connect(self._on_library_changed)
+        self.db.folders_changed.connect(self._on_library_changed)
+        self.db.video_updated.connect(lambda _vid: self._on_library_changed())
+        self.db.roots_changed.connect(self._on_library_changed)
+
+        self.scanner.scan_started.connect(lambda: self.library_view.set_scan_status(True, 1))
+        self.scanner.scan_progress.connect(
+            lambda rem: self.library_view.set_scan_status(rem > 0, rem)
+        )
+        self.scanner.scan_idle.connect(lambda: self.library_view.set_scan_status(False, 0))
+
+    def _connect_ipc_server(self) -> None:
+        if self._ipc_server is None:
+            return
+        self._ipc_server.open_file_requested.connect(self.open_external_video)
+        self._ipc_server.activate_requested.connect(self._bring_to_front)
+
+    def _connect_views(self) -> None:
+        # Library View
+        self.library_view.add_root_requested.connect(self.add_root_folder_dialog)
+        self.library_view.manage_roots_requested.connect(self.open_root_folders_dialog)
+        self.library_view.settings_requested.connect(self.open_settings_dialog)
+        self.library_view.rescan_requested.connect(self.rescan_all_roots)
+        self.library_view.open_file_requested.connect(self.open_file_dialog)
+        self.library_view.return_to_player_requested.connect(self.show_player_view)
+        self.library_view.folder_opened.connect(self.show_folder_view)
+        self.library_view.folder_resume_requested.connect(self.resume_folder)
+        self.library_view.video_play_requested.connect(self._play_video_record)
+        self.library_view.explorer_requested.connect(open_in_explorer)
+
+        # Folder Detail View
+        self.folder_view.back_requested.connect(self.show_library_view)
+        self.folder_view.play_video_requested.connect(self._play_video_record_with_playlist)
+        self.folder_view.rename_video_requested.connect(self.rename_video)
+        self.folder_view.delete_video_requested.connect(self.delete_video_to_recycle_bin)
+        self.folder_view.explorer_requested.connect(open_in_explorer)
+
+        # Player View
+        self.player_view.back_requested.connect(self._on_player_back)
+        self.player_view.open_file_requested.connect(self.open_file_dialog)
+        self.player_view.fullscreen_toggle_requested.connect(self.toggle_fullscreen)
+        self.player_view.pip_toggle_requested.connect(self.toggle_pip)
+        self.player_view.mini_pip_expand_requested.connect(self.show_player_view)
+        self.player_view.mini_pip_close_requested.connect(self._on_mini_pip_close)
+        self.player_view.mini_pip_drag_requested.connect(self._on_mini_pip_drag)
+        self.player_view.close_window_requested.connect(self.close)
+        self.player_view.sleep_timer_duration_requested.connect(self.set_sleep_timer_minutes)
+        self.player_view.sleep_timer_end_of_episode_requested.connect(self.set_sleep_timer_end_of_episode)
+        self.player_view.sleep_timer_action_changed.connect(self.set_sleep_timer_action)
+        self.player_view.sleep_timer_cancel_requested.connect(self.cancel_sleep_timer)
+        self.player_view.prev_requested.connect(self.play_prev_in_playlist)
+        self.player_view.next_requested.connect(self.play_next_in_playlist)
+        self.player_view.video_finished.connect(self._on_video_finished)
+        self.player_view.subtitle_style_requested.connect(self.open_subtitle_style_dialog)
+        self.player_view.opensubtitles_requested.connect(self.open_opensubtitles_dialog)
+        self.player_view.load_subtitle_file_requested.connect(self.open_subtitle_file_dialog)
+        self.player_view.error_occurred.connect(self._on_player_error)
+        self.player_view.progress_save_requested.connect(self.db.on_playback_progress)
+        self.player_view.audio_delay_save_requested.connect(self.db.on_audio_delay_changed)
+        self.player_view.sub_delay_save_requested.connect(self.db.on_sub_delay_changed)
+        self.player_view.hwdec_setting_changed.connect(
+            lambda enabled: self.db.set_setting("hwdec_enabled", "1" if enabled else "0")
+        )
+        self.player_view.autoplay_setting_changed.connect(
+            lambda enabled: self.db.set_setting("autoplay_next", "1" if enabled else "0")
+        )
+        self.player_view.volume_setting_changed.connect(self._schedule_volume_save)
+        self.player_view.video_adjustments_setting_changed.connect(self._schedule_video_adj_save)
+        self.player_view.audio_equalizer_setting_changed.connect(self._schedule_eq_save)
+        self.player_view.controller.loop_mode_changed.connect(lambda _m: self._update_playlist_nav())
+        self.player_view.controller.pause_changed.connect(
+            lambda _paused: self._sync_smtc_status(),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self.player_view.controller.stopped.connect(
+            self._sync_smtc_status,
+            Qt.ConnectionType.QueuedConnection,
+        )
+
+    def _connect_smtc(self) -> None:
+        self._smtc.play_requested.connect(lambda: self._handle_media_action("play"))
+        self._smtc.pause_requested.connect(lambda: self._handle_media_action("pause"))
+        self._smtc.next_requested.connect(lambda: self._handle_media_action("next"))
+        self._smtc.previous_requested.connect(lambda: self._handle_media_action("previous"))
+        self._smtc.stop_requested.connect(lambda: self._handle_media_action("stop"))
+
+    def _sync_smtc_status(self) -> None:
+        c = self.player_view.controller
+        if not c.current_path:
+            self._smtc.set_status(STATUS_STOPPED if self._had_media_playback else STATUS_CLOSED)
+            return
+        self._smtc.set_status(STATUS_PAUSED if c.is_paused else STATUS_PLAYING)
+
+    def _handle_media_action(self, action: str, *, from_fallback: bool = False) -> bool:
+        """Dispatch SMTC or fallback media-key action with ~150 ms bounce protection."""
+        if from_fallback and self._smtc.is_available:
+            return False
+
+        bucket = "play_pause" if action in ("toggle", "play", "pause") else action
+        now = time.monotonic()
+        last = self._last_media_action_ts.get(bucket)
+        if last is not None and (now - last) < MEDIA_ACTION_DEBOUNCE_SEC:
+            return False
+        self._last_media_action_ts[bucket] = now
+
+        c = self.player_view.controller
+        if action == "toggle":
+            if c.current_path:
+                c.toggle_pause()
+                self._sync_smtc_status()
+        elif action == "play":
+            if c.current_path:
+                c.set_pause(False)
+                c.show_osd("Playing", 900)
+                self._sync_smtc_status()
+        elif action == "pause":
+            if c.current_path:
+                c.set_pause(True)
+                c.show_osd("Paused", 900)
+                self._sync_smtc_status()
+        elif action == "next":
+            self.play_next_in_playlist()
+        elif action == "previous":
+            self.play_prev_in_playlist()
+        elif action == "stop":
+            if c.current_path:
+                self.player_view.save_current_progress()
+                self._mini_pip_pos = None
+                self._exit_mini_pip(hide_player=True)
+                self.player_view.stop_and_clear()
+                self.library_view.return_btn.setVisible(False)
+                if self.stack.currentIndex() == self.PAGE_PLAYER:
+                    self._on_player_back()
+                self._smtc.set_status(STATUS_STOPPED)
+            elif self._had_media_playback:
+                self._smtc.set_status(STATUS_STOPPED)
+        else:
+            return False
+        return True
+
+    def _setup_shortcuts(self) -> None:
+        c = self.player_view.controller
+
+        def bind_global(key: str, callback) -> None:
+            sc = QShortcut(QKeySequence(key), self)
+            sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            sc.activated.connect(callback)
+            self._global_shortcuts.append(sc)
+
+        def bind_player(key: str, callback) -> None:
+            sc = QShortcut(QKeySequence(key), self)
+            sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            sc.activated.connect(lambda fn=callback: self._if_playing(fn))
+            self._player_shortcuts.append(sc)
+
+        bind_global("Ctrl+O", self.open_file_dialog)
+
+        # Playback & window controls (Section 5 VLC Defaults)
+        bind_player("Space", c.toggle_pause)
+        bind_player("F", self.toggle_fullscreen)
+        bind_player("Escape", self._on_escape)
+
+        # Seeking
+        bind_player("Left", lambda: c.seek_relative(-10))
+        bind_player("Right", lambda: c.seek_relative(10))
+        bind_player("Shift+Left", lambda: c.seek_relative(-3))
+        bind_player("Shift+Right", lambda: c.seek_relative(3))
+        bind_player("Ctrl+Left", lambda: c.seek_relative(-60))
+        bind_player("Ctrl+Right", lambda: c.seek_relative(60))
+
+        # Volume & Mute (up to 200% boost)
+        bind_player("Up", lambda: c.adjust_volume(5))
+        bind_player("Down", lambda: c.adjust_volume(-5))
+        bind_player("M", c.toggle_mute)
+
+        # Playlist navigation
+        bind_player("N", self.play_next_in_playlist)
+        bind_player("P", self.play_prev_in_playlist)
+
+        # Playback speed (0.25x–4.0x, pitch corrected)
+        bind_player("[", lambda: c.adjust_speed(-SPEED_STEP))
+        bind_player("]", lambda: c.adjust_speed(SPEED_STEP))
+        bind_player("-", lambda: c.adjust_speed(-SPEED_STEP))
+        bind_player("+", lambda: c.adjust_speed(SPEED_STEP))
+        bind_player("Shift+=", lambda: c.adjust_speed(SPEED_STEP))
+        bind_player("=", c.reset_speed)
+
+        # Video aspect ratio / crop
+        bind_player("A", c.cycle_aspect_ratio)
+        bind_player("C", c.cycle_crop_mode)
+
+        # Subtitles & audio tracks
+        bind_player("V", c.cycle_primary_sub_track)
+        bind_player("Shift+V", c.cycle_secondary_sub_track)
+        bind_player("B", c.cycle_audio_track)
+
+        # Subtitle & audio sync delay (-/+50ms)
+        bind_player("G", lambda: c.adjust_sub_delay_ms(-DELAY_STEP_MS))
+        bind_player("H", lambda: c.adjust_sub_delay_ms(DELAY_STEP_MS))
+        bind_player("J", lambda: c.adjust_audio_delay_ms(-DELAY_STEP_MS))
+        bind_player("K", lambda: c.adjust_audio_delay_ms(DELAY_STEP_MS))
+
+        # Frame stepping, loop modes, A-B repeat & PiP
+        bind_player("E", c.frame_step)
+        bind_player("L", c.cycle_loop_mode)
+        bind_player("Shift+L", c.cycle_ab_loop)
+        bind_player("Alt+P", self.toggle_pip)
+
+    def _set_player_shortcuts_enabled(self, enabled: bool) -> None:
+        for sc in self._player_shortcuts:
+            sc.setEnabled(enabled)
+
+    def _if_playing(self, fn) -> None:
+        if self.stack.currentIndex() != self.PAGE_PLAYER:
+            return
+        if QApplication.activeModalWidget() is not None:
+            return
+        if self.player_view.is_screen_locked:
+            self.player_view.show_overlays()
+            return
+        fn()
+        self.player_view.show_overlays()
+
+    def _on_escape(self) -> None:
+        if self.player_view.close_active_popup():
+            return
+        if self._is_fullscreen:
+            self.toggle_fullscreen()
+            return
+        if self._is_pip:
+            self.toggle_pip()
+
+    def _on_library_changed(self) -> None:
+        self.library_view.schedule_refresh()
+        if self.folder_view.folder_id is not None:
+            self.folder_view.schedule_refresh()
+
+    # ------------------------------------------------------------------
+    # Window Events
+    # ------------------------------------------------------------------
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        apply_dark_titlebar(int(self.winId()))
+        # Trigger initial auto-scan shortly after window renders
+        if not hasattr(self, "_did_startup_scan"):
+            self._did_startup_scan = True
+            QTimer.singleShot(150, self.rescan_all_roots)
+        if self._initial_video:
+            video = self._initial_video
+            self._initial_video = None
+            QTimer.singleShot(60, lambda v=video: self.open_external_video(v))
+
+    def keyPressEvent(self, event) -> None:  # type: ignore[override]
+        action = _QT_MEDIA_KEY_MAP.get(Qt.Key(event.key()))
+        if action is not None and not self._smtc.is_available:
+            if QApplication.activeModalWidget() is None:
+                if not event.isAutoRepeat():
+                    self._handle_media_action(action, from_fallback=True)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def nativeEvent(self, eventType, message):  # type: ignore[override]
+        if sys.platform == "win32" and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == _WM_APPCOMMAND and not self._smtc.is_available:
+                    app_cmd = (int(msg.lParam) >> 16) & _APPCOMMAND_MASK
+                    action = _APPCOMMAND_MEDIA_MAP.get(app_cmd)
+                    if action is not None and QApplication.activeModalWidget() is None:
+                        self._handle_media_action(action, from_fallback=True)
+                        return True, 1
+                if self._is_pip and msg.message == _WM_NCHITTEST:
+                    lp = msg.lParam
+                    x = ctypes.c_short(lp & 0xFFFF).value
+                    y = ctypes.c_short((lp >> 16) & 0xFFFF).value
+                    rect = wintypes.RECT()
+                    ctypes.windll.user32.GetWindowRect(wintypes.HWND(int(self.winId())), ctypes.byref(rect))
+                    b = max(_PIP_RESIZE_BORDER, int(round(_PIP_RESIZE_BORDER * self.devicePixelRatioF())))
+                    left = x - rect.left < b
+                    right = rect.right - x < b
+                    top = y - rect.top < b
+                    bottom = rect.bottom - y < b
+                    if top and left:
+                        return True, _HTTOPLEFT
+                    if top and right:
+                        return True, _HTTOPRIGHT
+                    if bottom and left:
+                        return True, _HTBOTTOMLEFT
+                    if bottom and right:
+                        return True, _HTBOTTOMRIGHT
+                    if left:
+                        return True, _HTLEFT
+                    if right:
+                        return True, _HTRIGHT
+                    if top:
+                        return True, _HTTOP
+                    if bottom:
+                        return True, _HTBOTTOM
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
+    def _record_normal_geometry(self) -> None:
+        if (
+            self.isVisible()
+            and not self.isMinimized()
+            and not self.isMaximized()
+            and not self._is_fullscreen
+            and not self._is_pip
+        ):
+            self._last_normal_geometry = QRect(self.geometry())
+
+    def moveEvent(self, event) -> None:  # type: ignore[override]
+        super().moveEvent(event)
+        self._record_normal_geometry()
+        self.player_view.sync_overlay_geometry()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._record_normal_geometry()
+        self._sync_player_view_geometry()
+        self.player_view.sync_overlay_geometry()
+
+    def changeEvent(self, event) -> None:  # type: ignore[override]
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            is_min = self.isMinimized()
+            old_state = event.oldState()
+            if is_min and not self._was_minimized:
+                self._was_minimized = True
+                self.player_view.hide_overlays(force=True)
+                if (
+                    not self._is_pip
+                    and not self._entering_auto_pip
+                    and self.player_view.is_actively_playing
+                    and not self._background_audio_enabled
+                ):
+                    if self._auto_pip_on_minimize:
+                        was_max = bool(old_state & Qt.WindowState.WindowMaximized)
+                        pre_geo = (
+                            QRect(self._last_normal_geometry)
+                            if self._last_normal_geometry is not None
+                            else QRect(self.normalGeometry())
+                        )
+                        self._entering_auto_pip = True
+                        QTimer.singleShot(
+                            0,
+                            lambda m=was_max, g=pre_geo: self._enter_pip_from_minimize(m, g),
+                        )
+                    elif self.stack.currentIndex() == self.PAGE_PLAYER or self._in_mini_pip:
+                        self._paused_for_minimize = True
+                        self.player_view.controller.set_pause(True)
+            elif not is_min and self._was_minimized:
+                self._was_minimized = False
+                if self._paused_for_minimize:
+                    self._paused_for_minimize = False
+                    if (
+                        (self.stack.currentIndex() == self.PAGE_PLAYER or self._in_mini_pip)
+                        and self.player_view.controller.current_path
+                    ):
+                        self.player_view.controller.set_pause(False)
+                if self.stack.currentIndex() == self.PAGE_PLAYER:
+                    QTimer.singleShot(30, self.player_view.show_overlays)
+                elif self._in_mini_pip:
+                    QTimer.singleShot(30, self.player_view.sync_overlay_geometry)
+            elif not is_min and (self.stack.currentIndex() == self.PAGE_PLAYER or self._in_mini_pip):
+                QTimer.singleShot(30, self.player_view.sync_overlay_geometry)
+        elif event.type() == QEvent.Type.ActivationChange:
+            if not self.isActiveWindow():
+                if not self.player_view.has_active_popup_or_overlay():
+                    self.player_view.hide_overlays()
+            elif (
+                (self.stack.currentIndex() == self.PAGE_PLAYER or self._in_mini_pip)
+                and not self.isMinimized()
+            ):
+                QTimer.singleShot(20, self.player_view.sync_overlay_geometry)
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        if not self._toggling_pip:
+            self.player_view.hide_overlays(force=True)
+        super().hideEvent(event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            allowed = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
+            for url in event.mimeData().urls():
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in allowed:
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        video_paths: list[str] = []
+        sub_paths: list[str] = []
+        for url in event.mimeData().urls():
+            if not url.isLocalFile():
+                continue
+            path = url.toLocalFile()
+            ext = Path(path).suffix.lower()
+            if ext in VIDEO_EXTENSIONS:
+                video_paths.append(path)
+            elif ext in SUBTITLE_EXTENSIONS:
+                sub_paths.append(path)
+
+        if not video_paths and not sub_paths:
+            event.ignore()
+            return
+
+        if video_paths:
+            self.play_file(video_paths[0])
+            for idx, sub_path in enumerate(sub_paths):
+                self.player_view.load_external_subtitle(sub_path, select=(idx == 0))
+            event.acceptProposedAction()
+            return
+
+        if self.player_view.controller.current_path is None:
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                "Open a video first before dropping a subtitle file.",
+            )
+            event.acceptProposedAction()
+            return
+
+        if self.stack.currentIndex() != self.PAGE_PLAYER:
+            self.show_player_view()
+        for idx, sub_path in enumerate(sub_paths):
+            self.player_view.load_external_subtitle(sub_path, select=(idx == 0))
+        event.acceptProposedAction()
+
+    # ------------------------------------------------------------------
+    # Root Folder Actions
+    # ------------------------------------------------------------------
+    def add_root_folder_dialog(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Select Video Root Folder")
+        if not chosen:
+            return
+        self.add_root_folder(chosen)
+
+    def add_root_folder(self, path: str) -> None:
+        root_id = self.db.add_root_folder(path)
+        if root_id is not None:
+            self.scanner.scan_root(path)
+
+    def open_root_folders_dialog(self) -> None:
+        dlg = RootFoldersDialog(
+            db=self.db,
+            on_rescan_all=self.rescan_all_roots,
+            on_root_added=self.scanner.scan_root,
+            parent=self,
+        )
+        dlg.exec()
+
+    def open_settings_dialog(self) -> None:
+        dlg = SettingsDialog(
+            db=self.db,
+            on_open_subtitle_style=self.open_subtitle_style_dialog,
+            parent=self,
+        )
+        if dlg.exec() == SettingsDialog.DialogCode.Accepted:
+            self._background_audio_enabled = (
+                self.db.get_setting(BACKGROUND_AUDIO_SETTING_KEY, "0") != "0"
+            )
+            self._auto_pip_on_minimize = (
+                self.db.get_setting(AUTO_PIP_ON_MINIMIZE_SETTING_KEY, "1") != "0"
+            )
+
+    def open_subtitle_style_dialog(self) -> None:
+        c = self.player_view.controller
+        dlg = SubtitleStyleDialog(
+            initial_style=c.subtitle_style,
+            on_live_change=lambda style: c.apply_subtitle_style(style, show_osd=False),
+            parent=self,
+        )
+        if dlg.exec() == SubtitleStyleDialog.DialogCode.Accepted:
+            final_style = dlg.selected_style
+            save_subtitle_style(self.db, final_style)
+            c.apply_subtitle_style(final_style, show_osd=True)
+
+    def open_subtitle_file_dialog(self) -> None:
+        if self.player_view.controller.current_path is None:
+            return
+        start_dir = str(Path(self.player_view.controller.current_path).parent)
+        ext_filter = " ".join(f"*{ext}" for ext in sorted(SUBTITLE_EXTENSIONS))
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Subtitle File",
+            start_dir,
+            f"Subtitle Files ({ext_filter});;All Files (*.*)",
+        )
+        if path:
+            self.player_view.load_external_subtitle(path, select=True)
+
+    def open_opensubtitles_dialog(self) -> None:
+        cur_path = self.player_view.controller.current_path
+        if not cur_path:
+            return
+        dlg = OpenSubtitlesDialog(
+            db=self.db,
+            video_path=cur_path,
+            on_subtitle_downloaded=lambda sub_path: self.player_view.load_external_subtitle(
+                sub_path, select=True
+            ),
+            on_open_settings=self.open_settings_dialog,
+            parent=self,
+        )
+        dlg.exec()
+
+    def rescan_all_roots(self) -> None:
+        roots = [r.path for r in self.db.get_root_folders()]
+        if roots:
+            self.scanner.scan_all(roots)
+        else:
+            self.library_view.refresh()
+
+    # ------------------------------------------------------------------
+    # File / Video Context Actions
+    # ------------------------------------------------------------------
+    def rename_video(self, video: VideoRecord) -> None:
+        dlg = RenameVideoDialog(video.path, parent=self)
+        if dlg.exec() != RenameVideoDialog.DialogCode.Accepted or not dlg.new_filename:
+            return
+        old_path = Path(video.path)
+        new_path = old_path.with_name(dlg.new_filename)
+        try:
+            os.rename(old_path, new_path)
+        except OSError as exc:
+            QMessageBox.critical(self, "Rename Failed", f"Could not rename file:\n{exc}")
+            return
+
+        # Keep active player and playlist tracking aligned if user renamed the video
+        for i, item in enumerate(self._playlist):
+            if item.id == video.id:
+                self._playlist[i].path = str(new_path)
+                self._playlist[i].filename = new_path.name
+                break
+        cur_playing = self.player_view.controller.current_path
+        if cur_playing and os.path.normcase(cur_playing) == os.path.normcase(str(old_path)):
+            self.player_view.controller.update_current_path(str(new_path))
+            clean_name = format_display_filename(new_path.name)
+            self.player_view.set_title(clean_name, tooltip=new_path.name)
+            self._smtc.set_media_path(str(new_path))
+            if self.stack.currentIndex() == self.PAGE_PLAYER:
+                self.setWindowTitle(f"{clean_name} — {APP_NAME}")
+
+        self.db.rename_video(video.id, str(new_path), new_path.name)
+
+    def delete_video_to_recycle_bin(self, video: VideoRecord) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Delete to Recycle Bin",
+            f"Move this video to the Recycle Bin?\n\n{video.filename}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        target = Path(video.path)
+        cur_playing = self.player_view.controller.current_path
+        is_current = bool(
+            cur_playing and os.path.normcase(cur_playing) == os.path.normcase(str(target))
+        )
+        if is_current:
+            self._mini_pip_pos = None
+            self._exit_mini_pip(hide_player=True)
+            self.player_view.stop_and_clear()
+            self.library_view.return_btn.setVisible(False)
+            if self.stack.currentIndex() == self.PAGE_PLAYER:
+                self._on_player_back()
+
+        if target.exists():
+            try:
+                send2trash(str(target))
+            except Exception as exc:
+                QMessageBox.critical(self, "Delete Failed", f"Could not move file to Recycle Bin:\n{exc}")
+                return
+
+        self.db.delete_video_record(video.id)
+
+    # ------------------------------------------------------------------
+    # Navigation & Playback
+    # ------------------------------------------------------------------
+    def open_file_dialog(self) -> None:
+        ext_filter = " ".join(f"*{ext}" for ext in sorted(VIDEO_EXTENSIONS))
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Video File",
+            "",
+            f"Video Files ({ext_filter});;All Files (*.*)",
+        )
+        if path:
+            self.play_file(path)
+
+    def _compute_mini_pip_rect(self) -> QRect:
+        host_rect = self._central_host.rect()
+        host_w = max(_MINI_PIP_W, host_rect.width())
+        host_h = max(_MINI_PIP_H, host_rect.height())
+        mini_w = min(_MINI_PIP_W, max(320, host_w - _MINI_PIP_CLAMP_MARGIN * 2))
+        mini_h = min(_MINI_PIP_H, max(180, host_h - _MINI_PIP_CLAMP_MARGIN * 2))
+        if self._mini_pip_pos is None:
+            x = host_w - mini_w - _MINI_PIP_MARGIN
+            y = host_h - mini_h - _MINI_PIP_MARGIN
+        else:
+            x = self._mini_pip_pos.x()
+            y = self._mini_pip_pos.y()
+        x = max(_MINI_PIP_CLAMP_MARGIN, min(x, host_w - mini_w - _MINI_PIP_CLAMP_MARGIN))
+        y = max(_MINI_PIP_CLAMP_MARGIN, min(y, host_h - mini_h - _MINI_PIP_CLAMP_MARGIN))
+        return QRect(x, y, mini_w, mini_h)
+
+    def _sync_player_view_geometry(self) -> None:
+        if self._in_mini_pip:
+            target = self._compute_mini_pip_rect()
+            if self.player_view.geometry() != target:
+                self.player_view.setGeometry(target)
+            if self.player_view.isVisible():
+                self.player_view.raise_()
+        elif self.stack.currentIndex() == self.PAGE_PLAYER:
+            full_rect = self._central_host.rect()
+            if self.player_view.geometry() != full_rect:
+                self.player_view.setGeometry(full_rect)
+
+    def _enter_mini_pip(self) -> None:
+        self._in_mini_pip = True
+        self.player_view.set_mini_pip_mode(True)
+        self._sync_player_view_geometry()
+        if not self.player_view.isVisible():
+            self.player_view.show()
+        self.player_view.raise_()
+        self.player_view.sync_overlay_geometry()
+
+    def _exit_mini_pip(self, *, hide_player: bool) -> None:
+        was_mini = self._in_mini_pip
+        self._in_mini_pip = False
+        if was_mini or self.player_view.is_mini_pip_mode:
+            self.player_view.set_mini_pip_mode(False)
+        if hide_player:
+            self.player_view.set_active(False)
+            self.player_view.hide()
+
+    def _on_mini_pip_drag(self, dx: int, dy: int) -> None:
+        if not self._in_mini_pip:
+            return
+        cur = self._compute_mini_pip_rect()
+        self._mini_pip_pos = QPoint(cur.x() + dx, cur.y() + dy)
+        clamped = self._compute_mini_pip_rect()
+        self._mini_pip_pos = clamped.topLeft()
+        self.player_view.setGeometry(clamped)
+        self.player_view.raise_()
+        self.player_view.sync_overlay_geometry()
+
+    def _on_mini_pip_close(self) -> None:
+        self.player_view.save_current_progress()
+        self._mini_pip_pos = None
+        self._exit_mini_pip(hide_player=True)
+        self.player_view.stop_and_clear()
+        self.library_view.return_btn.setVisible(False)
+        self.library_view.schedule_refresh()
+        if self.folder_view.folder_id is not None:
+            self.folder_view.schedule_refresh()
+
+    def _prepare_for_non_player_view(self) -> None:
+        leaving_player = self.stack.currentIndex() == self.PAGE_PLAYER
+        was_actively_playing = self.player_view.is_actively_playing
+        keep_mini_pip = self._in_mini_pip or (leaving_player and was_actively_playing)
+        if self._is_pip:
+            self.set_pip_mode(False)
+        if self._is_fullscreen:
+            self.toggle_fullscreen()
+        self.player_view.set_screen_locked(False)
+        self._paused_for_minimize = False
+        self._set_player_shortcuts_enabled(False)
+        if keep_mini_pip and self.player_view.controller.current_path is not None:
+            self._enter_mini_pip()
+        else:
+            self.player_view.save_current_progress()
+            self._exit_mini_pip(hide_player=True)
+
+    def show_library_view(self) -> None:
+        self._prepare_for_non_player_view()
+        self.stack.setCurrentIndex(self.PAGE_LIBRARY)
+        self.setWindowTitle(APP_NAME)
+        self.library_view.return_btn.setVisible(self.player_view.controller.current_path is not None)
+        self.library_view.refresh()
+        if self._in_mini_pip:
+            self.player_view.raise_()
+            self.player_view.sync_overlay_geometry()
+
+    def show_folder_view(self, folder_id: int) -> None:
+        self._prepare_for_non_player_view()
+        self.folder_view.open_folder(folder_id)
+        self.stack.setCurrentIndex(self.PAGE_FOLDER)
+        folder = self.db.get_folder_by_id(folder_id)
+        self.setWindowTitle(f"{folder.name} — {APP_NAME}" if folder else APP_NAME)
+        if self._in_mini_pip:
+            self.player_view.raise_()
+            self.player_view.sync_overlay_geometry()
+
+    def show_player_view(self) -> None:
+        if self.player_view.controller.current_path is None:
+            return
+        cur = self.stack.currentIndex()
+        if cur != self.PAGE_PLAYER:
+            self._return_page = cur
+        self._exit_mini_pip(hide_player=False)
+        self.stack.setCurrentIndex(self.PAGE_PLAYER)
+        self._sync_player_view_geometry()
+        if not self.player_view.isVisible():
+            self.player_view.show()
+        self.player_view.raise_()
+        self._paused_for_minimize = False
+        self._set_player_shortcuts_enabled(True)
+        self.player_view.set_active(True)
+        self.player_view.sync_overlay_geometry()
+        self.setWindowTitle(f"{format_display_filename(self.player_view.controller.current_path)} — {APP_NAME}")
+
+    def _on_player_back(self) -> None:
+        if self._return_page == self.PAGE_FOLDER and self.folder_view.folder_id is not None:
+            self.show_folder_view(self.folder_view.folder_id)
+        else:
+            self.show_library_view()
+
+    def resume_folder(self, folder_id: int) -> None:
+        folder = self.db.get_folder_by_id(folder_id)
+        if folder is None:
+            return
+        playlist = self.db.get_videos_in_folder(
+            folder_id,
+            sort_field=self.db.get_setting("sort_field", "name"),
+            sort_desc=self.db.get_setting("sort_desc", "0") == "1",
+        )
+        target: VideoRecord | None = None
+        if folder.last_played_video_id is not None:
+            target = self.db.get_video_by_id(folder.last_played_video_id)
+        if target is None and playlist:
+            target = playlist[0]
+        if target is not None:
+            self.folder_view.open_folder(folder_id)
+            self._play_video_record_with_playlist(target, target.can_resume, playlist)
+
+    def _play_video_record(self, video: VideoRecord, resume: bool) -> None:
+        playlist = self.db.get_videos_in_folder(
+            video.folder_id,
+            sort_field=self.db.get_setting("sort_field", "name"),
+            sort_desc=self.db.get_setting("sort_desc", "0") == "1",
+        )
+        self._play_video_record_with_playlist(video, resume, playlist)
+
+    def _play_video_record_with_playlist(
+        self, video: VideoRecord, resume: bool, playlist: list[VideoRecord]
+    ) -> None:
+        self._playlist = list(playlist)
+        self._playlist_index = next(
+            (i for i, v in enumerate(self._playlist) if v.id == video.id), -1
+        )
+        start_sec = (video.last_position_ms / 1000.0) if (resume and video.can_resume) else None
+        self.play_file(video.path, start_seconds=start_sec)
+
+    def _bring_to_front(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        bring_window_to_front(int(self.winId()))
+
+    def open_external_video(self, path: str) -> None:
+        """Handle File Explorer double-click / CLI / single-instance IPC launch.
+
+        Reuses the running window, exits Library/Folder view cleanly into Player View,
+        registers & scans the parent folder if not yet in SQLite, and logs Last Played
+        and exact resume timestamps via main-thread signals.
+        """
+        target = Path(path)
+        if not target.is_file():
+            self._on_player_error(f"File not found:\n{path}")
+            return
+        resolved = str(target.resolve())
+        self._bring_to_front()
+        if self.player_view.is_screen_locked:
+            self.player_view.set_screen_locked(False)
+
+        # Immediately ensure parent folder + video row exist before playing so Last Played
+        # and exact resume timestamps log synchronously even before background scan finishes.
+        existing = self.db.get_video_by_path(resolved)
+        if existing is None:
+            self.db.register_external_video(resolved)
+        # Non-recursively discover sibling episodes in the parent folder without adding a recursive root.
+        self.scanner.scan_single_folder(str(target.parent))
+
+        self.play_file(resolved)
+        self.player_view.show_overlays()
+
+    def play_file(self, path: str, start_seconds: float | None = None) -> None:
+        if not Path(path).is_file():
+            self._on_player_error(f"File not found:\n{path}")
+            return
+
+        # Look up in DB to auto-resume when opening from drag-drop/CLI if start not specified
+        db_video = self.db.get_video_by_path(path)
+        if start_seconds is None and db_video is not None and db_video.can_resume:
+            start_seconds = db_video.last_position_ms / 1000.0
+
+        cur = self.stack.currentIndex()
+        if cur != self.PAGE_PLAYER:
+            self._return_page = cur
+
+        # If playing a standalone file outside the current playlist, build playlist from DB folder
+        in_playlist = any(
+            os.path.normcase(v.path) == os.path.normcase(str(Path(path).resolve()))
+            for v in self._playlist
+        )
+        if not in_playlist:
+            if db_video is not None:
+                self._playlist = self.db.get_videos_in_folder(
+                    db_video.folder_id,
+                    sort_field=self.db.get_setting("sort_field", "name"),
+                    sort_desc=self.db.get_setting("sort_desc", "0") == "1",
+                )
+                self._playlist_index = next(
+                    (i for i, v in enumerate(self._playlist) if v.id == db_video.id), -1
+                )
+            else:
+                self._playlist = []
+                self._playlist_index = -1
+
+        audio_delay_ms = db_video.audio_delay_ms if db_video is not None else 0
+        sub_delay_ms = db_video.sub_delay_ms if db_video is not None else 0
+
+        self._exit_mini_pip(hide_player=False)
+        self.stack.setCurrentIndex(self.PAGE_PLAYER)
+        self._sync_player_view_geometry()
+        if not self.player_view.isVisible():
+            self.player_view.show()
+        self.player_view.raise_()
+        self._paused_for_minimize = False
+        self._set_player_shortcuts_enabled(True)
+        self.player_view.set_active(True)
+        self.player_view.load_file(
+            path,
+            start_seconds=start_seconds,
+            audio_delay_ms=audio_delay_ms,
+            sub_delay_ms=sub_delay_ms,
+        )
+        self._update_playlist_nav()
+        if self.player_view.controller.current_path:
+            self._had_media_playback = True
+            self._smtc.set_media_path(path)
+            self._smtc.set_status(STATUS_PLAYING)
+        if db_video is not None:
+            self.db.mark_video_played(path)
+        self.setWindowTitle(f"{format_display_filename(path)} — {APP_NAME}")
+        self.library_view.return_btn.setVisible(True)
+
+    def _update_playlist_nav(self) -> None:
+        total = len(self._playlist)
+        idx = self._playlist_index
+        folder_loop = self.player_view.controller.loop_mode == LOOP_FOLDER
+        if total <= 0 or idx < 0:
+            self.player_view.set_playlist_nav_state(False, False)
+            return
+        if folder_loop:
+            self.player_view.set_playlist_nav_state(True, True)
+        else:
+            self.player_view.set_playlist_nav_state(idx > 0, idx + 1 < total)
+
+    def _on_video_finished(self) -> None:
+        if self._sleep_mode == "episode":
+            self._trigger_sleep_timer(reason="End of episode")
+            return
+        loop_mode = self.player_view.controller.loop_mode
+        if loop_mode == LOOP_FOLDER and self._playlist and self._playlist_index >= 0:
+            next_idx = (self._playlist_index + 1) % len(self._playlist)
+            self._playlist_index = next_idx
+            nxt = self._playlist[next_idx]
+            fresh = self.db.get_video_by_id(nxt.id) or nxt
+            self.play_file(fresh.path, start_seconds=0.0)
+            return
+        if (
+            self.player_view.autoplay_next
+            and self._playlist
+            and 0 <= self._playlist_index + 1 < len(self._playlist)
+        ):
+            self.play_next_in_playlist()
+
+    def play_next_in_playlist(self) -> None:
+        if not self._playlist or self._playlist_index < 0:
+            return
+        folder_loop = self.player_view.controller.loop_mode == LOOP_FOLDER
+        next_idx = self._playlist_index + 1
+        if next_idx >= len(self._playlist):
+            if folder_loop:
+                next_idx = 0
+            else:
+                return
+        self._playlist_index = next_idx
+        nxt = self._playlist[next_idx]
+        fresh = self.db.get_video_by_id(nxt.id) or nxt
+        self.play_file(fresh.path, start_seconds=0.0)
+
+    def play_prev_in_playlist(self) -> None:
+        if not self._playlist or self._playlist_index < 0:
+            return
+        folder_loop = self.player_view.controller.loop_mode == LOOP_FOLDER
+        prev_idx = self._playlist_index - 1
+        if prev_idx < 0:
+            if folder_loop:
+                prev_idx = len(self._playlist) - 1
+            else:
+                return
+        self._playlist_index = prev_idx
+        prv = self._playlist[prev_idx]
+        fresh = self.db.get_video_by_id(prv.id) or prv
+        self.play_file(fresh.path, start_seconds=0.0)
+
+    def toggle_fullscreen(self) -> None:
+        if self._is_pip:
+            self.set_pip_mode(False)
+        if self._is_fullscreen:
+            self.showNormal()
+            self._is_fullscreen = False
+        else:
+            self.showFullScreen()
+            self._is_fullscreen = True
+        self.player_view.set_fullscreen_state(self._is_fullscreen)
+        QTimer.singleShot(50, self.player_view.sync_overlay_geometry)
+        QTimer.singleShot(180, self.player_view.sync_overlay_geometry)
+
+    # ------------------------------------------------------------------
+    # Picture-in-Picture / Always-on-Top Mini-Player (Feature 28)
+    # ------------------------------------------------------------------
+    def _enter_pip_from_minimize(self, was_maximized: bool, pre_geo: QRect) -> None:
+        try:
+            if (
+                self._is_pip
+                or not self.isMinimized()
+                or not self.player_view.is_actively_playing
+                or self._background_audio_enabled
+                or not self._auto_pip_on_minimize
+            ):
+                return
+            self._was_minimized = False
+            self._paused_for_minimize = False
+            self._toggling_pip = True
+            try:
+                self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+            finally:
+                self._toggling_pip = False
+            self.set_pip_mode(True, pre_maximized=was_maximized, pre_geometry=pre_geo)
+        finally:
+            self._entering_auto_pip = False
+
+    def toggle_pip(self) -> None:
+        self.set_pip_mode(not self._is_pip)
+
+    def set_pip_mode(
+        self,
+        enabled: bool,
+        *,
+        pre_maximized: bool | None = None,
+        pre_geometry: QRect | None = None,
+    ) -> None:
+        enabled = bool(enabled)
+        if enabled == self._is_pip:
+            return
+        if enabled:
+            if self.player_view.controller.current_path is None:
+                return
+            if self._in_mini_pip or self.stack.currentIndex() != self.PAGE_PLAYER:
+                self.show_player_view()
+            self.player_view.close_active_popup()
+            self.player_view.hide_overlays(force=True)
+            if self._is_fullscreen:
+                self.showNormal()
+                self._is_fullscreen = False
+                self.player_view.set_fullscreen_state(False)
+
+            self._pre_pip_maximized = (
+                bool(pre_maximized) if pre_maximized is not None else self.isMaximized()
+            )
+            if pre_geometry is not None and pre_geometry.isValid():
+                self._pre_pip_geometry = QRect(pre_geometry)
+            else:
+                self._pre_pip_geometry = (
+                    self.normalGeometry() if self._pre_pip_maximized else self.geometry()
+                )
+            self._toggling_pip = True
+            try:
+                self._is_pip = True
+                self.setContentsMargins(4, 4, 4, 4)
+                self.setStyleSheet("QMainWindow { border: 1px solid #1E88E5; background-color: #0B0D11; }")
+                self.setMinimumSize(_PIP_MIN_W, _PIP_MIN_H)
+                self.setWindowFlags(
+                    self._normal_window_flags
+                    | Qt.WindowType.FramelessWindowHint
+                    | Qt.WindowType.WindowStaysOnTopHint
+                )
+                target_geo = self._last_pip_geometry
+                if target_geo is None:
+                    screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+                    if screen is not None:
+                        avail = screen.availableGeometry()
+                        target_geo = QRect(
+                            avail.right() - _PIP_DEFAULT_W - 24,
+                            avail.bottom() - _PIP_DEFAULT_H - 24,
+                            _PIP_DEFAULT_W,
+                            _PIP_DEFAULT_H,
+                        )
+                    else:
+                        target_geo = QRect(100, 100, _PIP_DEFAULT_W, _PIP_DEFAULT_H)
+                self.setGeometry(target_geo)
+                if not self._app_icon.isNull():
+                    self.setWindowIcon(self._app_icon)
+                self.showNormal()
+                self.raise_()
+                self.activateWindow()
+            finally:
+                self._toggling_pip = False
+            self._sync_player_view_geometry()
+            self.player_view.set_pip_mode(True)
+            QTimer.singleShot(40, self.player_view.sync_overlay_geometry)
+            QTimer.singleShot(140, self.player_view.raise_overlays)
+        else:
+            self._last_pip_geometry = self.geometry()
+            self.player_view.hide_overlays(force=True)
+            self._toggling_pip = True
+            try:
+                self._is_pip = False
+                self.setContentsMargins(0, 0, 0, 0)
+                self.setStyleSheet("")
+                self.setMinimumSize(_NORMAL_MIN_W, _NORMAL_MIN_H)
+                self.setWindowFlags(self._normal_window_flags)
+                if self._pre_pip_geometry is not None:
+                    self.setGeometry(self._pre_pip_geometry)
+                if self._pre_pip_maximized:
+                    self.showMaximized()
+                else:
+                    self.show()
+                if not self._app_icon.isNull():
+                    self.setWindowIcon(self._app_icon)
+                apply_dark_titlebar(int(self.winId()))
+                self.raise_()
+                self.activateWindow()
+            finally:
+                self._toggling_pip = False
+            self._sync_player_view_geometry()
+            self.player_view.set_pip_mode(False)
+            QTimer.singleShot(40, self.player_view.sync_overlay_geometry)
+            QTimer.singleShot(140, self.player_view.raise_overlays)
+
+    # ------------------------------------------------------------------
+    # Sleep Timer (Feature 30)
+    # ------------------------------------------------------------------
+    def set_sleep_timer_minutes(self, minutes: int, action: str = "pause") -> None:
+        mins = max(1, min(720, int(minutes)))
+        self._sleep_mode = "duration"
+        self._sleep_action = "close" if action == "close" else "pause"
+        self._sleep_preset_minutes = mins
+        self._sleep_deadline = time.monotonic() + mins * 60.0
+        self._sleep_timer.start()
+        self._refresh_sleep_timer_ui()
+        act_lbl = "close app" if self._sleep_action == "close" else "pause"
+        self.player_view.controller.show_osd(f"Sleep Timer: {mins}m ({act_lbl})", 1400)
+
+    def set_sleep_timer_end_of_episode(self, action: str = "pause") -> None:
+        self._sleep_timer.stop()
+        self._sleep_mode = "episode"
+        self._sleep_action = "close" if action == "close" else "pause"
+        self._sleep_deadline = None
+        self._sleep_preset_minutes = None
+        if self.player_view.controller.loop_mode == LOOP_SINGLE:
+            self.player_view.controller.set_loop_mode(LOOP_OFF, show_osd=False)
+        self._refresh_sleep_timer_ui()
+        act_lbl = "close app" if self._sleep_action == "close" else "pause"
+        self.player_view.controller.show_osd(f"Sleep Timer: End of episode ({act_lbl})", 1500)
+
+    def set_sleep_timer_action(self, action: str) -> None:
+        self._sleep_action = "close" if action == "close" else "pause"
+        self._refresh_sleep_timer_ui()
+
+    def cancel_sleep_timer(self) -> None:
+        if not self._sleep_mode:
+            return
+        self._sleep_timer.stop()
+        self._sleep_mode = ""
+        self._sleep_deadline = None
+        self._sleep_preset_minutes = None
+        self._refresh_sleep_timer_ui()
+        self.player_view.controller.show_osd("Sleep Timer cancelled", 1100)
+
+    def _on_sleep_timer_tick(self) -> None:
+        if self._sleep_mode != "duration" or self._sleep_deadline is None:
+            self._sleep_timer.stop()
+            return
+        remaining = self._sleep_deadline - time.monotonic()
+        if remaining <= 0.0:
+            self._trigger_sleep_timer(reason="Time elapsed")
+            return
+        self._refresh_sleep_timer_ui()
+
+    def _trigger_sleep_timer(self, *, reason: str) -> None:
+        action = self._sleep_action
+        self._sleep_timer.stop()
+        self._sleep_mode = ""
+        self._sleep_deadline = None
+        self._sleep_preset_minutes = None
+        self._refresh_sleep_timer_ui()
+        if action == "close":
+            self.player_view.controller.show_osd(f"Sleep Timer ({reason}) — Closing", 1000)
+            QTimer.singleShot(0, self.close)
+        else:
+            self.player_view.controller.set_pause(True)
+            self.player_view.controller.show_osd(f"Sleep Timer ({reason}) — Paused", 1800)
+
+    def _refresh_sleep_timer_ui(self) -> None:
+        verb = "Closing app" if self._sleep_action == "close" else "Pausing"
+        if self._sleep_mode == "duration" and self._sleep_deadline is not None:
+            rem_sec = max(0, int(round(self._sleep_deadline - time.monotonic())))
+            formatted = _format_sleep_countdown(rem_sec)
+            self.player_view.update_sleep_timer_ui(
+                active=True,
+                button_label=f"Sleep {formatted}",
+                badge_text=formatted,
+                status_text=f"{verb} in {formatted}",
+                action=self._sleep_action,
+                active_minutes=self._sleep_preset_minutes,
+                end_of_episode=False,
+            )
+        elif self._sleep_mode == "episode":
+            self.player_view.update_sleep_timer_ui(
+                active=True,
+                button_label="Sleep: End",
+                badge_text="End",
+                status_text=f"{verb} at end of current episode",
+                action=self._sleep_action,
+                active_minutes=None,
+                end_of_episode=True,
+            )
+        else:
+            self.player_view.update_sleep_timer_ui(
+                active=False,
+                button_label="Sleep",
+                badge_text="Off",
+                status_text="No sleep timer active.",
+                action=self._sleep_action,
+                active_minutes=None,
+                end_of_episode=False,
+            )
+
+    def _on_player_error(self, message: str) -> None:
+        QMessageBox.critical(self, APP_NAME, message)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._sleep_timer.stop()
+        self._volume_save_timer.stop()
+        self._video_adj_save_timer.stop()
+        self._eq_save_timer.stop()
+        self._flush_volume_setting()
+        self._flush_video_adj_setting()
+        self._flush_eq_setting()
+        self._smtc.close()
+        self.player_view.shutdown()
+        self.scanner.shutdown()
+        if self._ipc_server is not None:
+            self._ipc_server.shutdown()
+        if hasattr(self.library_view, "_refresh_timer"):
+            self.library_view._refresh_timer.stop()
+        if hasattr(self.folder_view, "_refresh_timer"):
+            self.folder_view._refresh_timer.stop()
+        self.db.close()
+        super().closeEvent(event)

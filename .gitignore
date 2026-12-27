@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+*.spec
+
+# Binaries (downloaded separately)
+bin/*.dll
+bin/*.exe
+bin/*.7z
+bin/*.zip
+bin/*.pdb
+bin/*.a
+bin/*.lib
+!bin/.gitkeep
+
+# Local app data / test artifacts
+*.log
+*.db
+*.sqlite
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.png
+*.jpg
+!assets/**
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

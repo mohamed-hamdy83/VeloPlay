@@ -1,0 +1,536 @@
+"""Library view: top bar, Continue Watching strip, and Folder Grid/List."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.config import (
+    APP_NAME,
+    APP_VERSION,
+    find_media_tool,
+    get_app_icon_path,
+    get_bin_dir,
+    get_resource_path,
+)
+from src.database.db import LibraryDatabase
+from src.library.models import FolderRecord, VideoRecord
+from src.ui.library_cards import ContinueWatchingCard, FolderCard
+
+FOLDER_SORT_OPTIONS = [
+    ("Name", "name"),
+    ("Last Played", "last_played"),
+    ("Date Added", "date_added"),
+    ("Duration", "duration"),
+    ("Size", "size"),
+]
+
+
+class _ResponsiveCardsHost(QWidget):
+    """Lays out cards in a responsive multi-column Grid or full-width List."""
+
+    def __init__(self, card_min_width: int = 262, spacing: int = 14, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._card_min_width = card_min_width
+        self._spacing = spacing
+        self._cards: list[QWidget] = []
+        self._is_list_mode = False
+        self._current_cols = 0
+
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setSpacing(spacing)
+        self._grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+
+    def set_cards(self, cards: list[QWidget], is_list_mode: bool) -> None:
+        self.clear()
+        self._cards = cards
+        self._is_list_mode = is_list_mode
+        self._current_cols = 0
+        self._relayout(force=True)
+
+    def clear(self) -> None:
+        while self._grid.count():
+            item = self._grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._cards = []
+        self._current_cols = 0
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._relayout(force=False)
+
+    def _compute_cols(self) -> int:
+        if self._is_list_mode:
+            return 1
+        avail = max(self._card_min_width, self.width())
+        return max(1, (avail + self._spacing) // (self._card_min_width + self._spacing))
+
+    def _relayout(self, force: bool) -> None:
+        if not self._cards:
+            return
+        cols = self._compute_cols()
+        if not force and cols == self._current_cols:
+            return
+        self._current_cols = cols
+
+        while self._grid.count():
+            self._grid.takeAt(0)
+
+        for c in range(self._grid.columnCount()):
+            self._grid.setColumnStretch(c, 0)
+
+        if self._is_list_mode:
+            self._grid.setColumnStretch(0, 1)
+            for idx, card in enumerate(self._cards):
+                self._grid.addWidget(card, idx, 0)
+        else:
+            for idx, card in enumerate(self._cards):
+                row, col = divmod(idx, cols)
+                self._grid.addWidget(card, row, col)
+
+
+class LibraryView(QWidget):
+    """Main Library screen featuring Continue Watching and Folder Grid/List."""
+
+    add_root_requested = Signal()
+    manage_roots_requested = Signal()
+    settings_requested = Signal()
+    rescan_requested = Signal()
+    open_file_requested = Signal()
+    return_to_player_requested = Signal()
+    folder_opened = Signal(int)  # folder_id
+    folder_resume_requested = Signal(int)  # folder_id
+    video_play_requested = Signal(object, bool)  # VideoRecord, resume
+    explorer_requested = Signal(str)  # path
+
+    def __init__(self, db: LibraryDatabase, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._db = db
+        self._view_mode = self._db.get_setting("view_mode", "grid")
+        if self._view_mode not in ("grid", "list"):
+            self._view_mode = "grid"
+        self._sort_field = self._db.get_setting("folder_sort_field", "name")
+        self._sort_desc = self._db.get_setting("folder_sort_desc", "0") == "1"
+        self._show_hidden = self._db.get_setting("show_hidden", "0") == "1"
+        self._is_scanning = False
+        self._scan_remaining = 0
+
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(120)
+        self._refresh_timer.timeout.connect(self.refresh)
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # --- Top Header ---
+        header = QFrame()
+        header.setObjectName("topHeader")
+        header.setFixedHeight(60)
+        h_layout = QHBoxLayout(header)
+        h_layout.setContentsMargins(16, 0, 16, 0)
+        h_layout.setSpacing(10)
+
+        logo = QLabel()
+        logo.setFixedSize(34, 34)
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo.setStyleSheet("background: transparent;")
+        png_icon = get_resource_path("assets/icon.png")
+        icon_src = png_icon if png_icon.is_file() else get_app_icon_path()
+        logo_pm = QPixmap(str(icon_src)) if icon_src is not None else QPixmap()
+        if not logo_pm.isNull():
+            logo.setPixmap(
+                logo_pm.scaled(
+                    32,
+                    32,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        else:
+            logo.setText("▶")
+            logo.setStyleSheet(
+                "background-color: #0078D4; color: #FFFFFF; border-radius: 8px; "
+                "font-size: 14px; font-weight: 700;"
+            )
+        title = QLabel(APP_NAME)
+        title.setObjectName("appTitle")
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search folders or videos…")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setMinimumWidth(180)
+        self.search_input.setMaximumWidth(320)
+        self.search_input.textChanged.connect(lambda _: self.schedule_refresh())
+
+        self.sort_combo = QComboBox()
+        for label, key in FOLDER_SORT_OPTIONS:
+            self.sort_combo.addItem(label, key)
+        idx = next((i for i, (_, k) in enumerate(FOLDER_SORT_OPTIONS) if k == self._sort_field), 0)
+        self.sort_combo.setCurrentIndex(idx)
+        self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
+
+        self.sort_dir_btn = QPushButton("↓" if self._sort_desc else "↑")
+        self.sort_dir_btn.setFixedWidth(34)
+        self.sort_dir_btn.setToolTip("Toggle ascending / descending sort")
+        self.sort_dir_btn.clicked.connect(self._toggle_sort_dir)
+
+        self.grid_btn = QPushButton("Grid")
+        self.grid_btn.setObjectName("segmentBtn")
+        self.grid_btn.setCheckable(True)
+        self.grid_btn.setChecked(self._view_mode == "grid")
+        self.grid_btn.clicked.connect(lambda: self._set_view_mode("grid"))
+
+        self.list_btn = QPushButton("List")
+        self.list_btn.setObjectName("segmentBtn")
+        self.list_btn.setCheckable(True)
+        self.list_btn.setChecked(self._view_mode == "list")
+        self.list_btn.clicked.connect(lambda: self._set_view_mode("list"))
+
+        self.hidden_btn = QPushButton("Hidden")
+        self.hidden_btn.setCheckable(True)
+        self.hidden_btn.setChecked(self._show_hidden)
+        self.hidden_btn.setToolTip("Show hidden / excluded folders")
+        self.hidden_btn.clicked.connect(self._toggle_show_hidden)
+
+        self.refresh_btn = QPushButton("↻")
+        self.refresh_btn.setFixedWidth(34)
+        self.refresh_btn.setToolTip("Rescan all root folders")
+        self.refresh_btn.clicked.connect(self.rescan_requested.emit)
+
+        self.manage_btn = QPushButton("Folders")
+        self.manage_btn.setToolTip("Manage watched root folders")
+        self.manage_btn.clicked.connect(self.manage_roots_requested.emit)
+
+        self.settings_btn = QPushButton("Settings")
+        self.settings_btn.setToolTip("OpenSubtitles API & Subtitle Settings")
+        self.settings_btn.clicked.connect(self.settings_requested.emit)
+
+        add_btn = QPushButton("+ Add Folder")
+        add_btn.setObjectName("primaryBtn")
+        add_btn.clicked.connect(self.add_root_requested.emit)
+
+        open_file_btn = QPushButton("Open File")
+        open_file_btn.setToolTip("Open a standalone video file (Ctrl+O)")
+        open_file_btn.clicked.connect(self.open_file_requested.emit)
+
+        self.return_btn = QPushButton("▶ Player")
+        self.return_btn.setVisible(False)
+        self.return_btn.setToolTip("Return to active video")
+        self.return_btn.clicked.connect(self.return_to_player_requested.emit)
+
+        h_layout.addWidget(logo)
+        h_layout.addWidget(title)
+        h_layout.addSpacing(6)
+        h_layout.addWidget(self.search_input, 1)
+        h_layout.addWidget(self.sort_combo)
+        h_layout.addWidget(self.sort_dir_btn)
+        h_layout.addWidget(self.grid_btn)
+        h_layout.addWidget(self.list_btn)
+        h_layout.addWidget(self.hidden_btn)
+        h_layout.addWidget(self.refresh_btn)
+        h_layout.addWidget(self.manage_btn)
+        h_layout.addWidget(self.settings_btn)
+        h_layout.addWidget(open_file_btn)
+        h_layout.addWidget(self.return_btn)
+        h_layout.addWidget(add_btn)
+        root.addWidget(header)
+
+        # --- Scrollable Content ---
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self.content = QWidget()
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setContentsMargins(24, 20, 24, 28)
+        self.content_layout.setSpacing(22)
+
+        # Continue Watching Section
+        self.cw_section = QWidget()
+        cw_layout = QVBoxLayout(self.cw_section)
+        cw_layout.setContentsMargins(0, 0, 0, 0)
+        cw_layout.setSpacing(10)
+
+        cw_header = QLabel("Continue Watching")
+        cw_header.setObjectName("sectionTitle")
+        cw_layout.addWidget(cw_header)
+
+        self.cw_scroll = QScrollArea()
+        self.cw_scroll.setWidgetResizable(True)
+        self.cw_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.cw_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.cw_scroll.setFixedHeight(224)
+
+        self.cw_host = QWidget()
+        self.cw_row = QHBoxLayout(self.cw_host)
+        self.cw_row.setContentsMargins(0, 0, 0, 8)
+        self.cw_row.setSpacing(14)
+        self.cw_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.cw_scroll.setWidget(self.cw_host)
+        cw_layout.addWidget(self.cw_scroll)
+
+        self.content_layout.addWidget(self.cw_section)
+
+        # Folders Section
+        self.folders_section = QWidget()
+        f_layout = QVBoxLayout(self.folders_section)
+        f_layout.setContentsMargins(0, 0, 0, 0)
+        f_layout.setSpacing(12)
+
+        f_header_row = QHBoxLayout()
+        self.folders_title = QLabel("Folders")
+        self.folders_title.setObjectName("sectionTitle")
+        self.folders_count_lbl = QLabel("")
+        self.folders_count_lbl.setObjectName("mutedLabel")
+        self.scan_badge = QLabel("")
+        self.scan_badge.setObjectName("scanBadge")
+        self.scan_badge.setVisible(False)
+        f_header_row.addWidget(self.folders_title)
+        f_header_row.addWidget(self.folders_count_lbl)
+        f_header_row.addStretch(1)
+        f_header_row.addWidget(self.scan_badge)
+        f_layout.addLayout(f_header_row)
+
+        self.no_match_lbl = QLabel("No folders match your search.")
+        self.no_match_lbl.setObjectName("mutedLabel")
+        self.no_match_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.no_match_lbl.setMinimumHeight(120)
+        self.no_match_lbl.setVisible(False)
+        f_layout.addWidget(self.no_match_lbl)
+
+        self.folders_host = _ResponsiveCardsHost(card_min_width=262, spacing=14)
+        f_layout.addWidget(self.folders_host)
+        self.content_layout.addWidget(self.folders_section)
+
+        # Empty State (no root folders configured yet)
+        self.empty_state = self._build_empty_state()
+        self.content_layout.addWidget(self.empty_state)
+
+        self.content_layout.addStretch(1)
+        self.scroll.setWidget(self.content)
+        root.addWidget(self.scroll, 1)
+
+    def _build_empty_state(self) -> QWidget:
+        wrap = QWidget()
+        outer = QVBoxLayout(wrap)
+        outer.setContentsMargins(0, 36, 0, 20)
+        outer.setSpacing(18)
+
+        drop_card = QFrame()
+        drop_card.setObjectName("dropZone")
+        drop_card.setMinimumHeight(250)
+        drop_card.setMaximumWidth(640)
+        card_layout = QVBoxLayout(drop_card)
+        card_layout.setContentsMargins(36, 36, 36, 36)
+        card_layout.setSpacing(12)
+        card_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        icon_lbl = QLabel("🎬")
+        icon_lbl.setStyleSheet("font-size: 42px; background: transparent;")
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        hero = QLabel("Build your VeloPlay library")
+        hero.setObjectName("heroTitle")
+        hero.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        sub = QLabel(
+            "Add a video root folder to automatically index subfolders, thumbnails, durations,\n"
+            "resume timestamps, and watched status — or drop any video file here to play."
+        )
+        sub.setObjectName("mutedLabel")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(12)
+        add_root_btn = QPushButton("+ Add Root Folder…")
+        add_root_btn.setObjectName("primaryBtn")
+        add_root_btn.clicked.connect(self.add_root_requested.emit)
+        open_btn = QPushButton("Open Video File…  (Ctrl+O)")
+        open_btn.clicked.connect(self.open_file_requested.emit)
+        btn_row.addWidget(add_root_btn)
+        btn_row.addWidget(open_btn)
+
+        card_layout.addWidget(icon_lbl)
+        card_layout.addWidget(hero)
+        card_layout.addWidget(sub)
+        card_layout.addSpacing(6)
+        card_layout.addLayout(btn_row)
+
+        center_row = QHBoxLayout()
+        center_row.addStretch(1)
+        center_row.addWidget(drop_card, 1)
+        center_row.addStretch(1)
+        outer.addLayout(center_row)
+
+        # Binary status bar card
+        status_card = QFrame()
+        status_card.setObjectName("card")
+        status_card.setMaximumWidth(640)
+        s_layout = QHBoxLayout(status_card)
+        s_layout.setContentsMargins(18, 12, 18, 12)
+        s_layout.setSpacing(20)
+        bin_dir = get_bin_dir()
+        for label_text, ok in [
+            ("libmpv-2.dll", (bin_dir / "libmpv-2.dll").is_file()),
+            ("ffmpeg.exe", find_media_tool("ffmpeg.exe") is not None),
+            ("ffprobe.exe", find_media_tool("ffprobe.exe") is not None),
+        ]:
+            color = "#2ECC71" if ok else "#E5484D"
+            dot = "●" if ok else "○"
+            item = QLabel(f'<span style="color:{color}">{dot}</span>  {label_text}')
+            item.setStyleSheet("background: transparent; font-size: 12px;")
+            s_layout.addWidget(item)
+        s_layout.addStretch(1)
+        ver = QLabel(f"v{APP_VERSION}")
+        ver.setObjectName("mutedLabel")
+        s_layout.addWidget(ver)
+
+        status_row = QHBoxLayout()
+        status_row.addStretch(1)
+        status_row.addWidget(status_card, 1)
+        status_row.addStretch(1)
+        outer.addLayout(status_row)
+        return wrap
+
+    def set_scan_status(self, active: bool, remaining: int = 0) -> None:
+        self._is_scanning = active
+        self._scan_remaining = remaining
+        if active:
+            self.scan_badge.setText(f"Scanning & indexing… ({remaining})")
+            self.scan_badge.setVisible(True)
+        else:
+            self.scan_badge.setVisible(False)
+
+    def schedule_refresh(self) -> None:
+        self._refresh_timer.start()
+
+    def _set_view_mode(self, mode: str) -> None:
+        if mode == self._view_mode:
+            self.grid_btn.setChecked(mode == "grid")
+            self.list_btn.setChecked(mode == "list")
+            return
+        self._view_mode = mode
+        self.grid_btn.setChecked(mode == "grid")
+        self.list_btn.setChecked(mode == "list")
+        self._db.set_setting("view_mode", mode)
+        self.refresh()
+
+    def _on_sort_changed(self) -> None:
+        field = self.sort_combo.currentData()
+        if field:
+            self._sort_field = str(field)
+            self._db.set_setting("folder_sort_field", self._sort_field)
+            self.refresh()
+
+    def _toggle_sort_dir(self) -> None:
+        self._sort_desc = not self._sort_desc
+        self.sort_dir_btn.setText("↓" if self._sort_desc else "↑")
+        self._db.set_setting("folder_sort_desc", "1" if self._sort_desc else "0")
+        self.refresh()
+
+    def _toggle_show_hidden(self, checked: bool) -> None:
+        self._show_hidden = checked
+        self._db.set_setting("show_hidden", "1" if checked else "0")
+        self.refresh()
+
+    def refresh(self) -> None:
+        roots = self._db.get_root_folders()
+        search = self.search_input.text().strip()
+        has_roots = len(roots) > 0
+
+        self.empty_state.setVisible(not has_roots)
+        self.folders_section.setVisible(has_roots)
+
+        # Continue Watching strip (hide during active search to keep focus on results)
+        cw_videos = (
+            self._db.get_continue_watching(limit=20, include_hidden=self._show_hidden)
+            if (has_roots and not search)
+            else []
+        )
+        self._populate_continue_watching(cw_videos)
+
+        if not has_roots:
+            self.folders_host.clear()
+            return
+
+        folders = self._db.get_folders(
+            include_hidden=self._show_hidden,
+            search=search,
+            sort_field=self._sort_field,
+            sort_desc=self._sort_desc,
+        )
+        most_recent_id = self._db.get_most_recent_folder_id(include_hidden=self._show_hidden)
+        self.folders_count_lbl.setText(f"({len(folders)})")
+
+        if not folders:
+            self.folders_host.clear()
+            if self._is_scanning:
+                self.no_match_lbl.setText("Scanning folders for videos…")
+            elif search:
+                self.no_match_lbl.setText(f'No folders or videos match "{search}".')
+            else:
+                self.no_match_lbl.setText("No video folders found in your root directories.")
+            self.no_match_lbl.setVisible(True)
+            return
+
+        self.no_match_lbl.setVisible(False)
+        is_list = self._view_mode == "list"
+        cards: list[QWidget] = []
+        for folder in folders:
+            card = FolderCard(
+                folder=folder,
+                is_list_mode=is_list,
+                is_most_recent_folder=(folder.id == most_recent_id),
+            )
+            card.open_requested.connect(lambda f: self.folder_opened.emit(f.id))
+            card.resume_requested.connect(lambda f: self.folder_resume_requested.emit(f.id))
+            card.toggle_hidden_requested.connect(self._on_toggle_folder_hidden)
+            card.mark_all_watched_requested.connect(self._on_mark_all_watched)
+            card.explorer_requested.connect(lambda f: self.explorer_requested.emit(f.path))
+            cards.append(card)
+        self.folders_host.set_cards(cards, is_list_mode=is_list)
+
+    def _populate_continue_watching(self, videos: list[VideoRecord]) -> None:
+        while self.cw_row.count():
+            item = self.cw_row.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        if not videos:
+            self.cw_section.setVisible(False)
+            return
+
+        self.cw_section.setVisible(True)
+        for video in videos:
+            card = ContinueWatchingCard(video)
+            card.play_requested.connect(lambda v: self.video_play_requested.emit(v, True))
+            self.cw_row.addWidget(card)
+
+    def _on_toggle_folder_hidden(self, folder: FolderRecord) -> None:
+        self._db.set_folder_hidden(folder.id, not folder.is_hidden)
+
+    def _on_mark_all_watched(self, folder: FolderRecord, watched: bool) -> None:
+        self._db.set_folder_all_watched(folder.id, watched)
