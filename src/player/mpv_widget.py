@@ -515,6 +515,7 @@ class MpvController(QObject):
         self._current_chapter = -1
         self._pending_audio_lang: str | None = None
         self._pending_sub_lang: str | None = None
+        self._has_folder_sub_pref: bool = False
         self._pending_folder_speed: float | None = None
         self._pending_subs_for_path: str | None = None
         self._pending_external_subs: list[Path] = []
@@ -906,6 +907,7 @@ class MpvController(QObject):
         self._current_chapter = -1
         self._pending_audio_lang = str(pref_audio_lang).strip().lower() if pref_audio_lang else None
         self._pending_sub_lang = str(pref_sub_lang).strip().lower() if pref_sub_lang else None
+        self._has_folder_sub_pref = bool(self._pending_sub_lang)
         self._pending_folder_speed = float(pref_speed) if pref_speed is not None else None
         self._pending_subs_for_path = file_path
         self._pending_external_subs = discover_matching_subtitles(file_path)
@@ -969,6 +971,7 @@ class MpvController(QObject):
             self._current_chapter = -1
             self._pending_audio_lang = None
             self._pending_sub_lang = None
+            self._has_folder_sub_pref = False
             self._pending_folder_speed = None
             self._pending_subs_for_path = None
             self._pending_external_subs = []
@@ -1011,12 +1014,13 @@ class MpvController(QObject):
         except Exception:
             pass
 
-    def seek_absolute(self, seconds: float) -> None:
+    def seek_absolute(self, seconds: float, *, exact: bool = False) -> None:
         if self._mpv is None or not self._current_path:
             return
         try:
             clamped = max(0.0, min(seconds, self._last_duration or seconds))
-            self._mpv.command("seek", clamped, "absolute")
+            mode = "absolute+exact" if exact else "absolute"
+            self._mpv.command("seek", clamped, mode)
         except Exception:
             pass
 
@@ -1492,7 +1496,7 @@ class MpvController(QObject):
             lang = guess_subtitle_lang(loaded_path, sub_path)
             ok = self.add_external_subtitle(
                 sub_path,
-                select=(idx == 0),
+                select=(idx == 0 and not self._has_folder_sub_pref),
                 lang=lang,
                 show_osd=False,
             )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -107,6 +107,41 @@ class _ResponsiveCardsHost(QWidget):
                 self._grid.addWidget(card, row, col)
 
 
+class _BadgedMoreButton(QPushButton):
+    """Compact '⋮' button with an optional subtle accent badge dot."""
+
+    def __init__(self, tooltip: str, parent: QWidget | None = None) -> None:
+        super().__init__("⋮", parent)
+        self.setObjectName("headerBtn")
+        self.setFixedSize(34, 32)
+        self.setToolTip(tooltip)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            "QPushButton#headerBtn { padding: 0px; font-size: 16px; font-weight: 700; }"
+        )
+        self._badge_color: str | None = None
+
+    def set_badge_color(self, hex_color: str | None) -> None:
+        if self._badge_color != hex_color:
+            self._badge_color = hex_color
+            self.update()
+
+    @property
+    def has_badge_dot(self) -> bool:
+        return self._badge_color is not None
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        super().paintEvent(event)
+        if not self._badge_color:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(self._badge_color))
+        p.drawEllipse(self.width() - 9, 4, 6, 6)
+        p.end()
+
+
 class LibraryView(QWidget):
     """Main Library screen featuring Continue Watching and Folder Grid/List."""
 
@@ -133,6 +168,7 @@ class LibraryView(QWidget):
         self._sort_field = self._db.get_setting("folder_sort_field", "name")
         self._sort_desc = self._db.get_setting("folder_sort_desc", "0") == "1"
         self._show_hidden = self._db.get_setting("show_hidden", "0") == "1"
+        self._queue_count = 0
         self._is_scanning = False
         self._scan_remaining = 0
         self._visible_folders: list[FolderRecord] = []
@@ -184,9 +220,6 @@ class LibraryView(QWidget):
         self._selection.selection_mode = enabled
         if not enabled and not self._selection.has_selection:
             self._selection.anchor_id = None
-        self.select_btn.blockSignals(True)
-        self.select_btn.setChecked(enabled)
-        self.select_btn.blockSignals(False)
         self._sync_selection_ui()
 
     def select_all_visible(self) -> None:
@@ -198,9 +231,6 @@ class LibraryView(QWidget):
 
     def clear_selection(self) -> None:
         self._selection.clear()
-        self.select_btn.blockSignals(True)
-        self.select_btn.setChecked(False)
-        self.select_btn.blockSignals(False)
         self._sync_selection_ui()
 
     def _build_ui(self) -> None:
@@ -208,13 +238,13 @@ class LibraryView(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # --- Top Header ---
+        # --- Decluttered Top Header (Logo + Wide Search | ▶ Player | + Add | ⋮) ---
         header = QFrame()
         header.setObjectName("topHeader")
         header.setFixedHeight(60)
         h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(10, 0, 10, 0)
-        h_layout.setSpacing(4)
+        h_layout.setContentsMargins(20, 0, 20, 0)
+        h_layout.setSpacing(12)
 
         logo = QLabel()
         logo.setFixedSize(28, 28)
@@ -244,111 +274,39 @@ class LibraryView(QWidget):
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search folders or videos…")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setMinimumWidth(68)
-        self.search_input.setMaximumWidth(280)
+        self.search_input.setMinimumWidth(220)
+        self.search_input.setMaximumWidth(560)
+        self.search_input.setFixedHeight(34)
         self.search_input.textChanged.connect(lambda _: self.schedule_refresh())
-
-        self.sort_combo = QComboBox()
-        self.sort_combo.setStyleSheet("QComboBox { min-width: 68px; padding: 4px 5px; }")
-        for label, key in FOLDER_SORT_OPTIONS:
-            self.sort_combo.addItem(label, key)
-        idx = next((i for i, (_, k) in enumerate(FOLDER_SORT_OPTIONS) if k == self._sort_field), 0)
-        self.sort_combo.setCurrentIndex(idx)
-        self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
-
-        self.sort_dir_btn = QPushButton("↓" if self._sort_desc else "↑")
-        self.sort_dir_btn.setObjectName("headerBtn")
-        self.sort_dir_btn.setFixedWidth(26)
-        self.sort_dir_btn.setToolTip("Toggle ascending / descending sort")
-        self.sort_dir_btn.clicked.connect(self._toggle_sort_dir)
-
-        self.grid_btn = QPushButton("Grid")
-        self.grid_btn.setObjectName("segmentBtn")
-        self.grid_btn.setStyleSheet("padding: 4px 7px;")
-        self.grid_btn.setCheckable(True)
-        self.grid_btn.setChecked(self._view_mode == "grid")
-        self.grid_btn.clicked.connect(lambda: self._set_view_mode("grid"))
-
-        self.list_btn = QPushButton("List")
-        self.list_btn.setObjectName("segmentBtn")
-        self.list_btn.setStyleSheet("padding: 4px 7px;")
-        self.list_btn.setCheckable(True)
-        self.list_btn.setChecked(self._view_mode == "list")
-        self.list_btn.clicked.connect(lambda: self._set_view_mode("list"))
-
-        self.hidden_btn = QPushButton("Hidden")
-        self.hidden_btn.setObjectName("headerBtn")
-        self.hidden_btn.setCheckable(True)
-        self.hidden_btn.setChecked(self._show_hidden)
-        self.hidden_btn.setToolTip("Show hidden / excluded folders")
-        self.hidden_btn.clicked.connect(self._toggle_show_hidden)
-
-        self.select_btn = QPushButton("Select")
-        self.select_btn.setObjectName("headerBtn")
-        self.select_btn.setCheckable(True)
-        self.select_btn.setToolTip("Toggle multi-selection mode (Esc to exit, Ctrl+A to select all)")
-        self.select_btn.clicked.connect(self.set_selection_mode)
-
-        self.refresh_btn = QPushButton("↻")
-        self.refresh_btn.setObjectName("headerBtn")
-        self.refresh_btn.setFixedWidth(26)
-        self.refresh_btn.setToolTip("Rescan all root folders")
-        self.refresh_btn.clicked.connect(self.rescan_requested.emit)
-
-        self.queue_btn = QPushButton("Queue")
-        self.queue_btn.setObjectName("headerBtn")
-        self.queue_btn.setToolTip("Open Watch Later / Up Next Queue")
-        self.queue_btn.clicked.connect(self.queue_requested.emit)
-
-        self.stats_btn = QPushButton("Stats")
-        self.stats_btn.setObjectName("headerBtn")
-        self.stats_btn.setToolTip("View Library Watch Stats")
-        self.stats_btn.clicked.connect(self.stats_requested.emit)
-
-        self.manage_btn = QPushButton("Folders")
-        self.manage_btn.setObjectName("headerBtn")
-        self.manage_btn.setToolTip("Manage watched root folders")
-        self.manage_btn.clicked.connect(self.manage_roots_requested.emit)
-
-        self.settings_btn = QPushButton("Settings")
-        self.settings_btn.setObjectName("headerBtn")
-        self.settings_btn.setToolTip("Preferences, Library & OpenSubtitles Settings")
-        self.settings_btn.clicked.connect(self.settings_requested.emit)
-
-        add_btn = QPushButton("+ Add")
-        add_btn.setObjectName("primaryBtn")
-        add_btn.setStyleSheet("padding: 5px 10px; font-size: 12px;")
-        add_btn.setToolTip("Add a video root folder")
-        add_btn.clicked.connect(self.add_root_requested.emit)
-
-        open_file_btn = QPushButton("Open")
-        open_file_btn.setObjectName("headerBtn")
-        open_file_btn.setToolTip("Open a standalone video file (Ctrl+O)")
-        open_file_btn.clicked.connect(self.open_file_requested.emit)
 
         self.return_btn = QPushButton("▶ Player")
         self.return_btn.setObjectName("headerBtn")
+        self.return_btn.setFixedHeight(32)
         self.return_btn.setVisible(False)
         self.return_btn.setToolTip("Return to active video")
         self.return_btn.clicked.connect(self.return_to_player_requested.emit)
 
+        add_btn = QPushButton("+ Add")
+        add_btn.setObjectName("primaryBtn")
+        add_btn.setFixedHeight(32)
+        add_btn.setStyleSheet("padding: 5px 14px; font-size: 12px;")
+        add_btn.setToolTip("Add a video root folder")
+        add_btn.clicked.connect(self.add_root_requested.emit)
+        self.add_btn = add_btn
+
+        self.more_btn = _BadgedMoreButton(
+            "More (Queue, Select Mode, Stats, Hidden Folders, Manage Roots, Rescan, Open File, Settings)"
+        )
+        self.more_btn.clicked.connect(self._show_more_menu)
+
         h_layout.addWidget(logo)
         h_layout.addWidget(title)
+        h_layout.addSpacing(8)
         h_layout.addWidget(self.search_input, 1)
-        h_layout.addWidget(self.sort_combo)
-        h_layout.addWidget(self.sort_dir_btn)
-        h_layout.addWidget(self.grid_btn)
-        h_layout.addWidget(self.list_btn)
-        h_layout.addWidget(self.select_btn)
-        h_layout.addWidget(self.hidden_btn)
-        h_layout.addWidget(self.refresh_btn)
-        h_layout.addWidget(self.queue_btn)
-        h_layout.addWidget(self.stats_btn)
-        h_layout.addWidget(self.manage_btn)
-        h_layout.addWidget(self.settings_btn)
-        h_layout.addWidget(open_file_btn)
+        h_layout.addStretch(1)
         h_layout.addWidget(self.return_btn)
         h_layout.addWidget(add_btn)
+        h_layout.addWidget(self.more_btn)
         root.addWidget(header)
 
         # --- Docked Batch Action Bar (visible when >= 1 folder is selected) ---
@@ -449,6 +407,8 @@ class LibraryView(QWidget):
         f_layout.setSpacing(12)
 
         f_header_row = QHBoxLayout()
+        f_header_row.setContentsMargins(0, 0, 0, 0)
+        f_header_row.setSpacing(8)
         self.folders_title = QLabel("Folders")
         self.folders_title.setObjectName("sectionTitle")
         self.folders_count_lbl = QLabel("")
@@ -456,10 +416,36 @@ class LibraryView(QWidget):
         self.scan_badge = QLabel("")
         self.scan_badge.setObjectName("scanBadge")
         self.scan_badge.setVisible(False)
+
+        self.sort_combo = QComboBox()
+        self.sort_combo.setFixedHeight(30)
+        self.sort_combo.setMinimumWidth(108)
+        for label, key in FOLDER_SORT_OPTIONS:
+            self.sort_combo.addItem(label, key)
+        idx = next((i for i, (_, k) in enumerate(FOLDER_SORT_OPTIONS) if k == self._sort_field), 0)
+        self.sort_combo.setCurrentIndex(idx)
+        self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
+
+        self.sort_dir_btn = QPushButton("↓" if self._sort_desc else "↑")
+        self.sort_dir_btn.setObjectName("headerBtn")
+        self.sort_dir_btn.setFixedSize(30, 30)
+        self.sort_dir_btn.setToolTip("Toggle ascending / descending sort")
+        self.sort_dir_btn.clicked.connect(self._toggle_sort_dir)
+
+        self.view_toggle_btn = QPushButton("⊞ Grid" if self._view_mode == "grid" else "☰ List")
+        self.view_toggle_btn.setObjectName("headerBtn")
+        self.view_toggle_btn.setFixedHeight(30)
+        self.view_toggle_btn.setMinimumWidth(72)
+        self.view_toggle_btn.setToolTip("Switch between Grid and List views")
+        self.view_toggle_btn.clicked.connect(self._toggle_view_mode)
+
         f_header_row.addWidget(self.folders_title)
         f_header_row.addWidget(self.folders_count_lbl)
-        f_header_row.addStretch(1)
         f_header_row.addWidget(self.scan_badge)
+        f_header_row.addStretch(1)
+        f_header_row.addWidget(self.sort_combo)
+        f_header_row.addWidget(self.sort_dir_btn)
+        f_header_row.addWidget(self.view_toggle_btn)
         f_layout.addLayout(f_header_row)
 
         self.no_match_lbl = QLabel("No folders match your search.")
@@ -575,14 +561,23 @@ class LibraryView(QWidget):
     def schedule_refresh(self) -> None:
         self._refresh_timer.start()
 
+    def _sync_view_toggle_ui(self) -> None:
+        if self._view_mode == "grid":
+            self.view_toggle_btn.setText("⊞ Grid")
+            self.view_toggle_btn.setToolTip("Showing Grid view — click to switch to List view")
+        else:
+            self.view_toggle_btn.setText("☰ List")
+            self.view_toggle_btn.setToolTip("Showing List view — click to switch to Grid view")
+
+    def _toggle_view_mode(self) -> None:
+        self._set_view_mode("list" if self._view_mode == "grid" else "grid")
+
     def _set_view_mode(self, mode: str) -> None:
         if mode == self._view_mode:
-            self.grid_btn.setChecked(mode == "grid")
-            self.list_btn.setChecked(mode == "list")
+            self._sync_view_toggle_ui()
             return
         self._view_mode = mode
-        self.grid_btn.setChecked(mode == "grid")
-        self.list_btn.setChecked(mode == "list")
+        self._sync_view_toggle_ui()
         self._db.set_setting("view_mode", mode)
         self.refresh()
 
@@ -604,8 +599,67 @@ class LibraryView(QWidget):
         self._db.set_setting("show_hidden", "1" if checked else "0")
         self.refresh()
 
+    def _build_more_menu(self) -> QMenu:
+        menu = QMenu(self)
+
+        q_label = (
+            f"Watch Later Queue ({self._queue_count})"
+            if self._queue_count > 0
+            else "Watch Later Queue"
+        )
+        act_queue = menu.addAction(q_label)
+        act_queue.triggered.connect(self.queue_requested.emit)
+
+        act_select = menu.addAction("Select Mode")
+        act_select.setCheckable(True)
+        act_select.setChecked(self._selection.selection_mode)
+        act_select.triggered.connect(lambda checked: self.set_selection_mode(checked))
+
+        act_stats = menu.addAction("Watch Stats")
+        act_stats.triggered.connect(self.stats_requested.emit)
+
+        hidden_count = len(self._db.get_hidden_folders())
+        hidden_label = f"Hidden Folders ({hidden_count})" if hidden_count > 0 else "Hidden Folders"
+        act_hidden = menu.addAction(hidden_label)
+        act_hidden.setCheckable(True)
+        act_hidden.setChecked(self._show_hidden)
+        act_hidden.triggered.connect(self._toggle_show_hidden)
+
+        menu.addSeparator()
+
+        act_manage = menu.addAction("Manage Root Folders")
+        act_manage.triggered.connect(self.manage_roots_requested.emit)
+
+        act_rescan = menu.addAction("Rescan Library")
+        act_rescan.triggered.connect(self.rescan_requested.emit)
+
+        act_open = menu.addAction("Open File…")
+        act_open.triggered.connect(self.open_file_requested.emit)
+
+        menu.addSeparator()
+
+        act_settings = menu.addAction("Settings")
+        act_settings.triggered.connect(self.settings_requested.emit)
+        return menu
+
+    def _show_more_menu(self) -> None:
+        menu = self._build_more_menu()
+        hint = menu.sizeHint()
+        pos = self.more_btn.mapToGlobal(self.more_btn.rect().bottomRight())
+        pos.setX(pos.x() - hint.width())
+        pos.setY(pos.y() + 6)
+        menu.exec(pos)
+
     def update_queue_count(self, count: int) -> None:
-        self.queue_btn.setText(f"Queue ({count})" if count > 0 else "Queue")
+        self._queue_count = max(0, int(count))
+        if self._queue_count > 0:
+            self.more_btn.set_badge_color("#1E88E5")
+            self.more_btn.setToolTip(f"More options — Watch Later Queue ({self._queue_count})")
+        else:
+            self.more_btn.set_badge_color(None)
+            self.more_btn.setToolTip(
+                "More (Queue, Select Mode, Stats, Hidden Folders, Manage Roots, Rescan, Open File, Settings)"
+            )
 
     def refresh(self) -> None:
         self.update_queue_count(self._db.get_watch_later_count())

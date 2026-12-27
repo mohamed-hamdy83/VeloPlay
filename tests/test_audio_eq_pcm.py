@@ -120,7 +120,7 @@ def _render_through_libmpv(
         af_snapshot = list(player.af or [])
         player.play(str(src_wav))
         player.wait_for_playback()
-        return af_snapshot, logs
+        return af_snapshot, list(logs)
     finally:
         player.terminate()
 

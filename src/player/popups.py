@@ -345,6 +345,15 @@ class OverlayPopup(QWidget):
         else:
             y = anchor_top_left.y() - popup_h - 10
 
+        owner = self._owner_window
+        if owner is not None and owner.isVisible():
+            win_tl = owner.mapToGlobal(QPoint(0, 0))
+            win_br = owner.mapToGlobal(QPoint(owner.width(), owner.height()))
+            if owner.width() >= popup_w + 16:
+                x = max(win_tl.x() + 10, min(x, win_br.x() - popup_w - 10))
+            if owner.height() >= popup_h + 16:
+                y = max(win_tl.y() + 10, min(y, win_br.y() - popup_h - 10))
+
         screen = QApplication.screenAt(anchor_top_left) or QApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()

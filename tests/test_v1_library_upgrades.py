@@ -319,8 +319,12 @@ def test_continue_watching_group_by_folder_and_settings_toggle(qtbot, tmp_path: 
         qtbot.addWidget(lib)
         lib.refresh()
         assert len(lib.cw_host.findChildren(ContinueWatchingCard)) == 2
-        assert lib.queue_btn.text() == "Queue"
-        assert lib.stats_btn.text() == "Stats"
+        assert lib._queue_count == 0
+        assert lib.more_btn.has_badge_dot is False
+        menu = lib._build_more_menu()
+        labels = [a.text() for a in menu.actions() if a.text()]
+        assert any("Watch Later Queue" in lbl for lbl in labels)
+        assert any("Watch Stats" in lbl for lbl in labels)
 
         dlg = SettingsDialog(db=db)
         qtbot.addWidget(dlg)
@@ -508,9 +512,9 @@ def test_mainwindow_queue_autonext_dnd_and_headers(qtbot, tmp_path: Path) -> Non
 
     try:
         # Library header fits cleanly at 940px minimum width with Queue & Stats buttons
-        assert win.library_view.queue_btn.isVisible()
-        assert win.library_view.stats_btn.isVisible()
-        header = win.library_view.queue_btn.parentWidget()
+        assert win.library_view.more_btn.isVisible()
+        assert win.library_view.add_btn.isVisible()
+        header = win.library_view.more_btn.parentWidget()
         assert header is not None
         assert header.layout().minimumSize().width() <= 940, (
             f"Library header min width {header.layout().minimumSize().width()} exceeds 940px"
@@ -558,8 +562,10 @@ def test_mainwindow_queue_autonext_dnd_and_headers(qtbot, tmp_path: Path) -> Non
         # Cross-folder Auto-Next: Queue [a1, b1], finish a1 -> b1, finish b1 -> queue empty -> folder auto-next b2!
         win.db.add_to_watch_later(va1.id)
         win.db.add_to_watch_later(vb1.id)
-        assert win.library_view.queue_btn.text() == "Queue (2)"
-        assert win.player_view._queue_btn.text() == "Q:2"
+        assert win.library_view._queue_count == 2
+        assert win.library_view.more_btn.has_badge_dot is True
+        assert win.player_view._queue_count == 2
+        assert win.player_view._top_more_btn.has_badge_dot is True
 
         with patch.object(win, "play_file", side_effect=fake_play_file):
             # Manual next on queued a1 jumps to b1 WITHOUT removing a1 from queue
@@ -581,7 +587,8 @@ def test_mainwindow_queue_autonext_dnd_and_headers(qtbot, tmp_path: Path) -> Non
             win._on_video_finished()
             assert len(played_calls) == 1 and Path(played_calls[0][0]) == b2.resolve()
             assert win.db.get_watch_later_queue() == []
-            assert win.library_view.queue_btn.text() == "Queue"
+            assert win.library_view._queue_count == 0
+            assert win.library_view.more_btn.has_badge_dot is False
 
             # Non-queued video finishing does NOT affect queue entries
             win.db.add_to_watch_later(va1.id)

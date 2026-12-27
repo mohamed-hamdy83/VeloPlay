@@ -294,8 +294,8 @@ def test_full_player_spec_e2e(qtbot, tmp_path: Path, app_appdata: Path, media_bu
         assert slider.thumb_provider.get_cached_pixmap(vkey, b_green) is not None
         slider.hide_preview()
 
-        # Video adjustments & Night Mode popup + _menu_open guard
-        pv._pic_btn.click()
+        # Video adjustments & Night Mode popup + _menu_open guard (opened via bottom ⋮ menu)
+        pv._toggle_video_popup()
         qtbot.wait(100)
         vpop = pv._video_popup
         assert vpop.isVisible() and pv._menu_open is True
@@ -311,7 +311,7 @@ def test_full_player_spec_e2e(qtbot, tmp_path: Path, app_appdata: Path, media_bu
 
         # Audio EQ popup + presets preserving audio delay & 180% boost & unrelated filter
         c._mpv.command("af", "add", "@keep_me:lavfi=[anull]")
-        pv._eq_btn.click()
+        pv._toggle_eq_popup()
         qtbot.wait(100)
         epop = pv._eq_popup
         assert epop.isVisible() and pv._menu_open is True
@@ -337,7 +337,7 @@ def test_full_player_spec_e2e(qtbot, tmp_path: Path, app_appdata: Path, media_bu
         labels = [f.get("label") for f in snap["af"] if isinstance(f, dict)]
         assert "keep_me" in labels and "velo_eq" not in labels
         assert snap["eq_enabled"] is False and snap["eq_preset"] == "Bass Boost"
-        assert pv._eq_btn.text() == "EQ Off"
+        assert pv._bottom_more_btn.has_badge_dot is True
         epop.enable_btn.click()
         qtbot.wait(60)
         snap = c.get_snapshot()
@@ -746,7 +746,7 @@ def test_full_player_spec_e2e(qtbot, tmp_path: Path, app_appdata: Path, media_bu
         assert pv.surface.cursor().shape() == Qt.CursorShape.ArrowCursor
 
         # Clean teardown check: no orphaned overlays, no lingering MPV/scanner threads
-        pv._sleep_btn.click()
+        pv._toggle_sleep_popup()
         qtbot.wait(60)
         win.close()
         qtbot.wait(200)

@@ -8,17 +8,25 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from src.database.db import LibraryDatabase
-from src.library.models import VideoRecord, format_folder_name, format_total_duration_ms
+from src.library.models import (
+    DEFAULT_SKIP_INTRO_SECONDS,
+    SKIP_INTRO_SECONDS_SETTING_KEY,
+    VideoRecord,
+    format_folder_name,
+    format_total_duration_ms,
+)
 from src.ui.library_cards import VideoCard
 from src.ui.library_view import _ResponsiveCardsHost
 from src.ui.selection import SelectionState
@@ -40,6 +48,7 @@ class FolderDetailView(QWidget):
     rename_video_requested = Signal(object)  # VideoRecord
     delete_video_requested = Signal(object)  # VideoRecord
     delete_videos_batch_requested = Signal(list)  # list[VideoRecord]
+    folder_skip_seconds_changed = Signal(int, object)  # folder_id, int|None
     explorer_requested = Signal(str)  # path
 
     def __init__(self, db: LibraryDatabase, parent: QWidget | None = None) -> None:
@@ -133,47 +142,91 @@ class FolderDetailView(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # --- Top Header ---
+        # --- Clean Two-Row Header ---
         header = QFrame()
         header.setObjectName("topHeader")
-        header.setFixedHeight(64)
-        h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(16, 0, 16, 0)
-        h_layout.setSpacing(10)
+        h_outer = QVBoxLayout(header)
+        h_outer.setContentsMargins(20, 12, 20, 12)
+        h_outer.setSpacing(10)
+
+        # Row 1: Back | Full Folder Title | Primary Resume Button | Overflow "⋮"
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(12)
 
         back_btn = QPushButton("← Library")
+        back_btn.setObjectName("headerBtn")
+        back_btn.setFixedHeight(32)
+        back_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         back_btn.clicked.connect(self.back_requested.emit)
 
-        title_col = QVBoxLayout()
-        title_col.setContentsMargins(0, 6, 0, 6)
-        title_col.setSpacing(2)
-        title_top_row = QHBoxLayout()
-        title_top_row.setContentsMargins(0, 0, 0, 0)
-        title_top_row.setSpacing(6)
+        self._raw_folder_title = "Folder"
         self.folder_title = QLabel("Folder")
-        self.folder_title.setObjectName("appTitle")
+        self.folder_title.setObjectName("heroTitle")
+        self.folder_title.setStyleSheet("font-size: 19px; font-weight: 700; background: transparent;")
+        self.folder_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.folder_title.setMinimumWidth(140)
+
+        self.resume_folder_btn = QPushButton("▶ Resume")
+        self.resume_folder_btn.setObjectName("primaryBtn")
+        self.resume_folder_btn.setFixedHeight(32)
+        self.resume_folder_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.resume_folder_btn.clicked.connect(self._on_resume_folder_clicked)
+
+        self.more_btn = QPushButton("⋮")
+        self.more_btn.setObjectName("headerBtn")
+        self.more_btn.setFixedSize(34, 32)
+        self.more_btn.setToolTip("Folder actions (Select Mode, Skip Duration, Explorer, Pin)")
+        self.more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.more_btn.setStyleSheet("font-size: 16px; font-weight: 700; padding: 0px;")
+        self.more_btn.clicked.connect(self._show_more_menu)
+
+        row1.addWidget(back_btn)
+        row1.addWidget(self.folder_title, 1)
+        row1.addWidget(self.resume_folder_btn)
+        row1.addWidget(self.more_btn)
+        h_outer.addLayout(row1)
+
+        # Row 2: Stats + Readable Pills (left) | Filter, Sort, Dir, Grid/List Toggle (right)
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(10)
+
+        meta_left = QHBoxLayout()
+        meta_left.setContentsMargins(0, 0, 0, 0)
+        meta_left.setSpacing(8)
+
         self.folder_badges_host = QWidget()
         self.folder_badges_host.setStyleSheet("background: transparent;")
+        self.folder_badges_host.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.folder_badges_row = QHBoxLayout(self.folder_badges_host)
         self.folder_badges_row.setContentsMargins(0, 0, 0, 0)
-        self.folder_badges_row.setSpacing(4)
-        title_top_row.addWidget(self.folder_title)
-        title_top_row.addWidget(self.folder_badges_host)
-        title_top_row.addStretch(1)
+        self.folder_badges_row.setSpacing(5)
+
+        self._raw_folder_subtitle = ""
         self.folder_subtitle = QLabel("")
-        self.folder_subtitle.setObjectName("tinyMuted")
-        self.folder_subtitle.setMaximumWidth(520)
-        title_col.addLayout(title_top_row)
-        title_col.addWidget(self.folder_subtitle)
+        self.folder_subtitle.setObjectName("mutedLabel")
+        self.folder_subtitle.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.folder_subtitle.setMinimumWidth(140)
+
+        meta_left.addWidget(self.folder_badges_host)
+        meta_left.addWidget(self.folder_subtitle, 1)
+
+        controls_right = QHBoxLayout()
+        controls_right.setContentsMargins(0, 0, 0, 0)
+        controls_right.setSpacing(6)
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Filter videos…")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setMinimumWidth(160)
-        self.search_input.setMaximumWidth(280)
+        self.search_input.setMinimumWidth(170)
+        self.search_input.setMaximumWidth(240)
+        self.search_input.setFixedHeight(30)
         self.search_input.textChanged.connect(lambda _: self.schedule_refresh())
 
         self.sort_combo = QComboBox()
+        self.sort_combo.setFixedHeight(30)
+        self.sort_combo.setMinimumWidth(108)
         for label, key in VIDEO_SORT_OPTIONS:
             self.sort_combo.addItem(label, key)
         idx = next((i for i, (_, k) in enumerate(VIDEO_SORT_OPTIONS) if k == self._sort_field), 0)
@@ -181,48 +234,43 @@ class FolderDetailView(QWidget):
         self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
 
         self.sort_dir_btn = QPushButton("↓" if self._sort_desc else "↑")
-        self.sort_dir_btn.setFixedWidth(34)
+        self.sort_dir_btn.setObjectName("headerBtn")
+        self.sort_dir_btn.setFixedSize(30, 30)
         self.sort_dir_btn.setToolTip("Toggle ascending / descending sort")
         self.sort_dir_btn.clicked.connect(self._toggle_sort_dir)
 
+        self.view_toggle_btn = QPushButton("⊞ Grid" if self._view_mode == "grid" else "☰ List")
+        self.view_toggle_btn.setObjectName("headerBtn")
+        self.view_toggle_btn.setFixedHeight(30)
+        self.view_toggle_btn.setMinimumWidth(72)
+        self.view_toggle_btn.setToolTip("Switch between Grid and List views")
+        self.view_toggle_btn.clicked.connect(self._toggle_view_mode)
+
+        controls_right.addWidget(self.search_input)
+        controls_right.addWidget(self.sort_combo)
+        controls_right.addWidget(self.sort_dir_btn)
+        controls_right.addWidget(self.view_toggle_btn)
+
+        row2.addLayout(meta_left, 1)
+        row2.addLayout(controls_right)
+        h_outer.addLayout(row2)
+        root.addWidget(header)
+
+        # Keep hidden compatibility references wired to the exact same handlers
+        self.select_btn = QPushButton("Select")
+        self.select_btn.setCheckable(True)
+        self.select_btn.setVisible(False)
+        self.select_btn.clicked.connect(self.set_selection_mode)
         self.grid_btn = QPushButton("Grid")
-        self.grid_btn.setObjectName("segmentBtn")
         self.grid_btn.setCheckable(True)
         self.grid_btn.setChecked(self._view_mode == "grid")
+        self.grid_btn.setVisible(False)
         self.grid_btn.clicked.connect(lambda: self._set_view_mode("grid"))
-
         self.list_btn = QPushButton("List")
-        self.list_btn.setObjectName("segmentBtn")
         self.list_btn.setCheckable(True)
         self.list_btn.setChecked(self._view_mode == "list")
+        self.list_btn.setVisible(False)
         self.list_btn.clicked.connect(lambda: self._set_view_mode("list"))
-
-        self.select_btn = QPushButton("Select")
-        self.select_btn.setObjectName("headerBtn")
-        self.select_btn.setCheckable(True)
-        self.select_btn.setToolTip("Toggle multi-selection mode (Esc to exit, Ctrl+A to select all)")
-        self.select_btn.clicked.connect(self.set_selection_mode)
-
-        self.resume_folder_btn = QPushButton("▶ Resume")
-        self.resume_folder_btn.setObjectName("primaryBtn")
-        self.resume_folder_btn.clicked.connect(self._on_resume_folder_clicked)
-
-        self.explorer_btn = QPushButton("Explorer")
-        self.explorer_btn.setToolTip("Open folder in File Explorer")
-        self.explorer_btn.clicked.connect(self._on_open_folder_explorer)
-
-        h_layout.addWidget(back_btn)
-        h_layout.addSpacing(4)
-        h_layout.addLayout(title_col, 1)
-        h_layout.addWidget(self.search_input)
-        h_layout.addWidget(self.sort_combo)
-        h_layout.addWidget(self.sort_dir_btn)
-        h_layout.addWidget(self.grid_btn)
-        h_layout.addWidget(self.list_btn)
-        h_layout.addWidget(self.select_btn)
-        h_layout.addWidget(self.explorer_btn)
-        h_layout.addWidget(self.resume_folder_btn)
-        root.addWidget(header)
 
         # --- Docked Batch Action Bar (visible when >= 1 video is selected) ---
         self.batch_bar = QFrame()
@@ -308,21 +356,31 @@ class FolderDetailView(QWidget):
         saved_mode = self._db.get_setting("view_mode", "grid")
         if saved_mode in ("grid", "list"):
             self._view_mode = saved_mode
-            self.grid_btn.setChecked(saved_mode == "grid")
-            self.list_btn.setChecked(saved_mode == "list")
+            self._sync_view_toggle_ui()
         self.refresh()
+
+    def _sync_view_toggle_ui(self) -> None:
+        self.grid_btn.setChecked(self._view_mode == "grid")
+        self.list_btn.setChecked(self._view_mode == "list")
+        if self._view_mode == "grid":
+            self.view_toggle_btn.setText("⊞ Grid")
+            self.view_toggle_btn.setToolTip("Showing Grid view — click to switch to List view")
+        else:
+            self.view_toggle_btn.setText("☰ List")
+            self.view_toggle_btn.setToolTip("Showing List view — click to switch to Grid view")
+
+    def _toggle_view_mode(self) -> None:
+        self._set_view_mode("list" if self._view_mode == "grid" else "grid")
 
     def schedule_refresh(self) -> None:
         self._refresh_timer.start()
 
     def _set_view_mode(self, mode: str) -> None:
         if mode == self._view_mode:
-            self.grid_btn.setChecked(mode == "grid")
-            self.list_btn.setChecked(mode == "list")
+            self._sync_view_toggle_ui()
             return
         self._view_mode = mode
-        self.grid_btn.setChecked(mode == "grid")
-        self.list_btn.setChecked(mode == "list")
+        self._sync_view_toggle_ui()
         self._db.set_setting("view_mode", mode)
         self.refresh()
 
@@ -339,6 +397,24 @@ class FolderDetailView(QWidget):
         self._db.set_setting("sort_desc", "1" if self._sort_desc else "0")
         self.refresh()
 
+    def _update_elided_header_text(self) -> None:
+        title_w = max(140, self.folder_title.width() or 500)
+        self.folder_title.setText(
+            self.folder_title.fontMetrics().elidedText(
+                self._raw_folder_title, Qt.TextElideMode.ElideRight, title_w
+            )
+        )
+        sub_w = max(140, self.folder_subtitle.width() or 420)
+        self.folder_subtitle.setText(
+            self.folder_subtitle.fontMetrics().elidedText(
+                self._raw_folder_subtitle, Qt.TextElideMode.ElideMiddle, sub_w
+            )
+        )
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._update_elided_header_text()
+
     def refresh(self) -> None:
         if self._folder_id is None:
             return
@@ -348,7 +424,7 @@ class FolderDetailView(QWidget):
             return
 
         formatted = format_folder_name(folder.name)
-        self.folder_title.setText(formatted.display_title)
+        self._raw_folder_title = formatted.display_title
         self.folder_title.setToolTip(f"{folder.name}\n{folder.path}")
         while self.folder_badges_row.count():
             item = self.folder_badges_row.takeAt(0)
@@ -359,21 +435,22 @@ class FolderDetailView(QWidget):
         if folder.is_pinned:
             pin_lbl = QLabel("PINNED")
             pin_lbl.setObjectName("badgePinned")
+            pin_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             self.folder_badges_row.addWidget(pin_lbl)
-        for badge_text in formatted.badges[:4]:
+        for badge_text in formatted.badges[:5]:
             b_lbl = QLabel(badge_text)
             b_lbl.setObjectName("badgeMeta")
+            b_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             self.folder_badges_row.addWidget(b_lbl)
+        self.folder_badges_host.setVisible(self.folder_badges_row.count() > 0)
+
         count_txt = "1 video" if folder.video_count == 1 else f"{folder.video_count} videos"
-        raw_sub = (
+        self._raw_folder_subtitle = (
             f"{count_txt}  •  {format_total_duration_ms(folder.total_duration_ms)}  •  "
             f"{folder.watched_count}/{folder.video_count} watched  •  {folder.path}"
         )
-        fm = self.folder_subtitle.fontMetrics()
-        self.folder_subtitle.setText(
-            fm.elidedText(raw_sub, Qt.TextElideMode.ElideMiddle, max(220, self.folder_subtitle.maximumWidth()))
-        )
         self.folder_subtitle.setToolTip(folder.path)
+        self._update_elided_header_text()
 
         search = self.search_input.text().strip()
         videos = self._db.get_videos_in_folder(
@@ -385,7 +462,6 @@ class FolderDetailView(QWidget):
         self._current_videos = videos
         self._selection.prune([v.id for v in videos])
 
-        # Update top Resume/Play button
         if folder.last_played_video_id is not None:
             self.resume_folder_btn.setText("▶ Resume Last")
             self.resume_folder_btn.setEnabled(True)
@@ -531,3 +607,73 @@ class FolderDetailView(QWidget):
         folder = self._db.get_folder_by_id(self._folder_id)
         if folder is not None:
             self.explorer_requested.emit(folder.path)
+
+    def _effective_folder_skip_seconds(self, folder) -> tuple[int, bool]:
+        if folder.skip_seconds is not None:
+            return (int(folder.skip_seconds), True)
+        try:
+            default_val = int(
+                self._db.get_setting(
+                    SKIP_INTRO_SECONDS_SETTING_KEY, str(DEFAULT_SKIP_INTRO_SECONDS)
+                )
+            )
+        except ValueError:
+            default_val = DEFAULT_SKIP_INTRO_SECONDS
+        return (max(5, min(600, default_val)), False)
+
+    def _build_more_menu(self) -> QMenu:
+        menu = QMenu(self)
+        folder = self._db.get_folder_by_id(self._folder_id) if self._folder_id is not None else None
+
+        act_select = menu.addAction("Select Mode")
+        act_select.setCheckable(True)
+        act_select.setChecked(self._selection.selection_mode)
+        act_select.triggered.connect(lambda checked: self.set_selection_mode(checked))
+
+        menu.addSeparator()
+        if folder is not None:
+            skip_val, is_custom = self._effective_folder_skip_seconds(folder)
+            suffix = "*" if is_custom else ""
+            act_skip = menu.addAction(f"Skip Intro Fallback Duration ({skip_val}s{suffix})…")
+            act_skip.triggered.connect(self._on_edit_skip_seconds)
+
+        menu.addSeparator()
+        if folder is not None:
+            pin_label = "Unpin Folder" if folder.is_pinned else "Pin Folder"
+            act_pin = menu.addAction(pin_label)
+            act_pin.triggered.connect(
+                lambda: self._db.set_folder_pinned(folder.id, not folder.is_pinned)
+            )
+
+        act_exp = menu.addAction("Open in Explorer")
+        act_exp.setEnabled(folder is not None)
+        act_exp.triggered.connect(self._on_open_folder_explorer)
+        return menu
+
+    def _show_more_menu(self) -> None:
+        menu = self._build_more_menu()
+        hint = menu.sizeHint()
+        pos = self.more_btn.mapToGlobal(self.more_btn.rect().bottomRight())
+        pos.setX(pos.x() - hint.width())
+        pos.setY(pos.y() + 6)
+        menu.exec(pos)
+
+    def _on_edit_skip_seconds(self) -> None:
+        if self._folder_id is None:
+            return
+        folder = self._db.get_folder_by_id(self._folder_id)
+        if folder is None:
+            return
+        current, _is_custom = self._effective_folder_skip_seconds(folder)
+        val, ok = QInputDialog.getInt(
+            self,
+            "Folder Fallback Skip Duration",
+            "Jump forward duration (seconds) when Tab is pressed with no active intro window:",
+            value=max(5, min(600, current)),
+            minValue=5,
+            maxValue=600,
+        )
+        if ok:
+            self._db.set_folder_skip_seconds(folder.id, val)
+            self.folder_skip_seconds_changed.emit(folder.id, val)
+            self.refresh()

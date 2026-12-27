@@ -295,9 +295,9 @@ def test_library_view_multiselection_and_batch_folder_actions(qtbot, tmp_path: P
         assert lib.batch_hide_btn.text() == "Hide Selected"
 
         # Grid <-> List preserves folder selection
-        lib.list_btn.click()
+        lib.view_toggle_btn.click()
         assert lib.selected_folder_ids == {folders_created[0], folders_created[1]}
-        lib.grid_btn.click()
+        lib.view_toggle_btn.click()
         assert lib.selected_folder_ids == {folders_created[0], folders_created[1]}
 
         # Pin all (when mixed/unpinned), then Unpin all (when all pinned)
@@ -342,7 +342,7 @@ def test_library_view_multiselection_and_batch_folder_actions(qtbot, tmp_path: P
         assert len(lib_emits) == 1
         assert db.get_folder_by_id(folders_created[0]).is_hidden is True
         assert db.get_folder_by_id(folders_created[1]).is_hidden is True
-        lib.hidden_btn.click()
+        lib._toggle_show_hidden(True)
         lib.refresh()
         lib._on_ctrl_a()
         assert len(lib.selected_folder_ids) == 3
@@ -367,8 +367,8 @@ def test_mainwindow_batch_delete_unloads_active_player_and_clears_nav_selection(
     qtbot.wait(200)
 
     try:
-        # Library header with Select + Queue + Stats still fits at 940px
-        header = win.library_view.select_btn.parentWidget()
+        # Library header with Logo + Search + Player + Add + ⋮ still fits cleanly at 940px
+        header = win.library_view.more_btn.parentWidget()
         assert header is not None
         assert header.layout().minimumSize().width() <= 940, (
             f"Library header min width {header.layout().minimumSize().width()} exceeds 940px"

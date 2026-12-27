@@ -112,7 +112,8 @@ class LibraryDatabase(QObject):
                 last_played_at INTEGER,
                 pref_audio_lang TEXT,
                 pref_sub_lang TEXT,
-                pref_speed REAL
+                pref_speed REAL,
+                skip_seconds INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS videos (
@@ -131,6 +132,10 @@ class LibraryDatabase(QObject):
                 audio_delay_ms INTEGER DEFAULT 0,
                 sub_delay_ms INTEGER DEFAULT 0,
                 thumb_path TEXT,
+                intro_start_ms INTEGER,
+                intro_end_ms INTEGER,
+                intro_source TEXT DEFAULT 'none',
+                intro_scan_status TEXT DEFAULT '',
                 FOREIGN KEY (folder_id) REFERENCES folders(id) ON DELETE CASCADE
             );
 
@@ -194,6 +199,10 @@ class LibraryDatabase(QObject):
                 self._conn.execute(
                     "ALTER TABLE folders ADD COLUMN pref_speed REAL"
                 )
+            if "skip_seconds" not in folder_cols:
+                self._conn.execute(
+                    "ALTER TABLE folders ADD COLUMN skip_seconds INTEGER"
+                )
 
             video_cols = {
                 str(r["name"])
@@ -211,6 +220,32 @@ class LibraryDatabase(QObject):
                 self._conn.execute(
                     "ALTER TABLE videos ADD COLUMN thumb_path TEXT"
                 )
+            if "intro_start_ms" not in video_cols:
+                self._conn.execute(
+                    "ALTER TABLE videos ADD COLUMN intro_start_ms INTEGER"
+                )
+            if "intro_end_ms" not in video_cols:
+                self._conn.execute(
+                    "ALTER TABLE videos ADD COLUMN intro_end_ms INTEGER"
+                )
+            if "intro_source" not in video_cols:
+                self._conn.execute(
+                    "ALTER TABLE videos ADD COLUMN intro_source TEXT DEFAULT 'none'"
+                )
+            if "intro_scan_status" not in video_cols:
+                self._conn.execute(
+                    "ALTER TABLE videos ADD COLUMN intro_scan_status TEXT DEFAULT ''"
+                )
+
+            # Idempotently clear any stale non-chapter intro windows (e.g. old audio/manual rows)
+            # without touching watch progress, bookmarks, or folder pins.
+            self._conn.execute(
+                """
+                UPDATE videos
+                SET intro_start_ms = NULL, intro_end_ms = NULL, intro_source = 'none', intro_scan_status = ''
+                WHERE intro_source != 'chapter' OR intro_source IS NULL
+                """
+            )
 
             self._conn.execute(
                 """
@@ -1362,6 +1397,26 @@ class LibraryDatabase(QObject):
             audio_delay_ms=int(row["audio_delay_ms"] or 0),
             sub_delay_ms=int(row["sub_delay_ms"] or 0),
             thumb_path=str(row["thumb_path"]) if row["thumb_path"] else None,
+            intro_start_ms=(
+                int(row["intro_start_ms"])
+                if "intro_start_ms" in keys and row["intro_start_ms"] is not None
+                else None
+            ),
+            intro_end_ms=(
+                int(row["intro_end_ms"])
+                if "intro_end_ms" in keys and row["intro_end_ms"] is not None
+                else None
+            ),
+            intro_source=(
+                str(row["intro_source"] or "none")
+                if "intro_source" in keys and row["intro_source"]
+                else "none"
+            ),
+            intro_scan_status=(
+                str(row["intro_scan_status"] or "")
+                if "intro_scan_status" in keys and row["intro_scan_status"]
+                else ""
+            ),
             folder_name=str(row["folder_name"]) if "folder_name" in keys and row["folder_name"] else "",
             folder_path=str(row["folder_path"]) if "folder_path" in keys and row["folder_path"] else "",
         )
@@ -1428,7 +1483,7 @@ class LibraryDatabase(QObject):
             SELECT
                 f.id, f.path, f.name, f.is_hidden, COALESCE(f.is_pinned, 0) AS is_pinned,
                 f.last_played_video_id, f.last_played_at,
-                f.pref_audio_lang, f.pref_sub_lang, f.pref_speed,
+                f.pref_audio_lang, f.pref_sub_lang, f.pref_speed, f.skip_seconds,
                 COUNT(v.id) AS video_count,
                 COALESCE(SUM(CASE WHEN v.is_watched = 1 THEN 1 ELSE 0 END), 0) AS watched_count,
                 COALESCE(SUM(COALESCE(v.duration_ms, 0)), 0) AS total_duration_ms,
@@ -1468,6 +1523,7 @@ class LibraryDatabase(QObject):
                 pref_audio_lang=str(r["pref_audio_lang"]) if r["pref_audio_lang"] is not None else None,
                 pref_sub_lang=str(r["pref_sub_lang"]) if r["pref_sub_lang"] is not None else None,
                 pref_speed=float(r["pref_speed"]) if r["pref_speed"] is not None else None,
+                skip_seconds=int(r["skip_seconds"]) if r["skip_seconds"] is not None else None,
                 video_count=int(r["video_count"] or 0),
                 watched_count=int(r["watched_count"] or 0),
                 total_duration_ms=int(r["total_duration_ms"] or 0),
@@ -1526,7 +1582,7 @@ class LibraryDatabase(QObject):
             SELECT
                 f.id, f.path, f.name, f.is_hidden, COALESCE(f.is_pinned, 0) AS is_pinned,
                 f.last_played_video_id, f.last_played_at,
-                f.pref_audio_lang, f.pref_sub_lang, f.pref_speed,
+                f.pref_audio_lang, f.pref_sub_lang, f.pref_speed, f.skip_seconds,
                 COUNT(v.id) AS video_count,
                 COALESCE(SUM(CASE WHEN v.is_watched = 1 THEN 1 ELSE 0 END), 0) AS watched_count,
                 COALESCE(SUM(COALESCE(v.duration_ms, 0)), 0) AS total_duration_ms,
@@ -1560,6 +1616,7 @@ class LibraryDatabase(QObject):
             pref_audio_lang=str(row["pref_audio_lang"]) if row["pref_audio_lang"] is not None else None,
             pref_sub_lang=str(row["pref_sub_lang"]) if row["pref_sub_lang"] is not None else None,
             pref_speed=float(row["pref_speed"]) if row["pref_speed"] is not None else None,
+            skip_seconds=int(row["skip_seconds"]) if row["skip_seconds"] is not None else None,
             video_count=int(row["video_count"] or 0),
             watched_count=int(row["watched_count"] or 0),
             total_duration_ms=int(row["total_duration_ms"] or 0),
@@ -1947,3 +2004,25 @@ class LibraryDatabase(QObject):
                 "UPDATE folders SET pref_speed = ? WHERE id = ?",
                 (val, int(folder_id)),
             )
+
+    def get_folder_skip_seconds(self, folder_id: int) -> int | None:
+        if self._closed:
+            return None
+        row = self._conn.execute(
+            "SELECT skip_seconds FROM folders WHERE id = ?",
+            (int(folder_id),),
+        ).fetchone()
+        if not row or row["skip_seconds"] is None:
+            return None
+        return max(5, min(600, int(row["skip_seconds"])))
+
+    def set_folder_skip_seconds(self, folder_id: int, seconds: int | None) -> None:
+        if self._closed:
+            return
+        val = None if seconds is None else max(5, min(600, int(seconds)))
+        with self._conn:
+            self._conn.execute(
+                "UPDATE folders SET skip_seconds = ? WHERE id = ?",
+                (val, int(folder_id)),
+            )
+        self.folders_changed.emit()

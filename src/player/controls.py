@@ -625,6 +625,8 @@ class SeekSlider(QSlider):
         self._video_key: str = ""
         self._ab_a: float | None = None
         self._ab_b: float | None = None
+        self._intro_start_ms: int | None = None
+        self._intro_end_ms: int | None = None
         self._chapters: list[dict] = []
         self._bookmarks: list[BookmarkRecord] = []
         self._hovered = False
@@ -665,6 +667,42 @@ class SeekSlider(QSlider):
         self._ab_a = a_sec
         self._ab_b = b_sec
         self.update()
+
+    def set_intro_window(self, start_ms: int | None, end_ms: int | None) -> None:
+        if (
+            start_ms is not None
+            and end_ms is not None
+            and int(end_ms) > int(start_ms)
+        ):
+            self._intro_start_ms = max(0, int(start_ms))
+            self._intro_end_ms = int(end_ms)
+        else:
+            self._intro_start_ms = None
+            self._intro_end_ms = None
+        self.update()
+
+    @property
+    def intro_window(self) -> tuple[int | None, int | None]:
+        return (self._intro_start_ms, self._intro_end_ms)
+
+    def compute_intro_rect(self) -> QRectF | None:
+        """Compute the painted highlight QRectF for the active intro window, or None."""
+        if (
+            self._duration <= 0.0
+            or self._intro_start_ms is None
+            or self._intro_end_ms is None
+            or self._intro_end_ms <= self._intro_start_ms
+        ):
+            return None
+        sx = self._time_to_x(self._intro_start_ms / 1000.0)
+        ex = self._time_to_x(self._intro_end_ms / 1000.0)
+        if sx is None or ex is None:
+            return None
+        cy = self.height() / 2.0
+        track_h = 5.0 if self._hovered or self.isSliderDown() else 4.0
+        left_x = min(sx, ex)
+        span_w = max(3.0, abs(ex - sx))
+        return QRectF(left_x, cy - track_h / 2.0, span_w, track_h)
 
     def set_chapters(self, chapters: list[dict]) -> None:
         self._chapters = [dict(ch) for ch in (chapters or [])]
@@ -887,6 +925,17 @@ class SeekSlider(QSlider):
             played_rect = QRectF(pad, cy - track_h / 2.0, handle_x - pad, track_h)
             p.setBrush(QColor(ACCENT_BLUE_LIGHT))
             p.drawRoundedRect(played_rect, track_h / 2.0, track_h / 2.0)
+
+        # Faint accent-tinted range highlight for the video's intro window
+        intro_rect = self.compute_intro_rect()
+        if intro_rect is not None:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(44, 230, 197, 92))
+            p.drawRoundedRect(intro_rect, track_h / 2.0, track_h / 2.0)
+            edge_pen = QPen(QColor(95, 240, 213, 185), 1.0)
+            p.setPen(edge_pen)
+            p.drawLine(int(round(intro_rect.left())), int(cy - 5), int(round(intro_rect.left())), int(cy + 5))
+            p.drawLine(int(round(intro_rect.right())), int(cy - 5), int(round(intro_rect.right())), int(cy + 5))
 
         # Subtle MKV chapter tick marks
         if self._chapters and self._duration > 0.0:

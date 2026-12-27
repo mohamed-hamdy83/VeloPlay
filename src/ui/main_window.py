@@ -426,6 +426,7 @@ class MainWindow(QMainWindow):
         self.folder_view.rename_video_requested.connect(self.rename_video)
         self.folder_view.delete_video_requested.connect(self.delete_video_to_recycle_bin)
         self.folder_view.delete_videos_batch_requested.connect(self.delete_videos_to_recycle_bin)
+        self.folder_view.folder_skip_seconds_changed.connect(self._on_folder_skip_seconds_changed)
         self.folder_view.explorer_requested.connect(open_in_explorer)
 
         # Player View
@@ -851,6 +852,14 @@ class MainWindow(QMainWindow):
         fid = self._current_folder_id_for_prefs()
         if fid is not None and not self._space_hold_active:
             self.db.set_folder_speed(fid, speed)
+
+    def _on_folder_skip_seconds_changed(self, folder_id: int, seconds: object) -> None:
+        cur = self.player_view.controller.current_path
+        if not cur:
+            return
+        db_video = self.db.get_video_by_path(cur)
+        if db_video is not None and db_video.folder_id == int(folder_id):
+            self.player_view.set_folder_skip_seconds(int(seconds) if seconds is not None else None)
 
     def _on_library_changed(self) -> None:
         self.library_view.schedule_refresh()
@@ -1687,10 +1696,13 @@ class MainWindow(QMainWindow):
         pref_audio_lang: str | None = None
         pref_sub_lang: str | None = None
         pref_speed: float | None = None
-        if self._remember_folder_prefs and db_video is not None:
-            pref_audio_lang, pref_sub_lang, pref_speed = self.db.get_folder_playback_prefs(
-                db_video.folder_id
-            )
+        folder_skip_seconds: int | None = None
+        if db_video is not None:
+            folder_skip_seconds = self.db.get_folder_skip_seconds(db_video.folder_id)
+            if self._remember_folder_prefs:
+                pref_audio_lang, pref_sub_lang, pref_speed = self.db.get_folder_playback_prefs(
+                    db_video.folder_id
+                )
 
         self._cancel_space_hold()
         self.library_view.clear_selection()
@@ -1704,6 +1716,7 @@ class MainWindow(QMainWindow):
         self._paused_for_minimize = False
         self._set_player_shortcuts_enabled(True)
         self.player_view.set_active(True)
+        self.player_view.set_folder_skip_seconds(folder_skip_seconds)
         self.player_view.load_file(
             path,
             start_seconds=start_seconds,

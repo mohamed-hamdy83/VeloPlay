@@ -17,6 +17,10 @@ REMEMBER_FOLDER_PREFS_SETTING_KEY = "remember_folder_playback_prefs"
 _KNOWN_MEDIA_EXTS = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
 _SPACE_RE = re.compile(r"\s+")
 _CRC32_TAG_RE = re.compile(r"\[[0-9A-Fa-f]{8}\]")
+_SITE_GROUP_BRACKET_RE = re.compile(
+    r"\b(?:yts|yify|rarbg|etrg|psa|qxr|tigole|amzn|nf|dsnp|hmax|atvp|gg|bz|mx|ag|lt)\b",
+    re.IGNORECASE,
+)
 _BRACKET_RE = re.compile(r"\[([^\[\]]+)\]")
 _LEADING_GROUP_RE = re.compile(r"^\s*\[[^\[\]]+\]\s*")
 _SXXEXX_RE = re.compile(
@@ -90,6 +94,7 @@ _BADGE_PATTERNS: tuple[tuple[re.Pattern[str], str, int], ...] = (
     (re.compile(r"\bbrrip\b", re.IGNORECASE), "BRRip", 30),
     (re.compile(r"\bweb[- ]?dl\b|\bwebdl\b", re.IGNORECASE), "WEB-DL", 30),
     (re.compile(r"\bweb[- ]?rip\b", re.IGNORECASE), "WEBRip", 30),
+    (re.compile(r"\bweb\b", re.IGNORECASE), "WEB", 31),
     (re.compile(r"\bhdtv\b", re.IGNORECASE), "HDTV", 30),
     (re.compile(r"\bdvdrip\b", re.IGNORECASE), "DVDRip", 30),
     (re.compile(r"\bav1\b", re.IGNORECASE), "AV1", 40),
@@ -110,6 +115,9 @@ _BADGE_PATTERNS: tuple[tuple[re.Pattern[str], str, int], ...] = (
     (re.compile(r"\bac3\b", re.IGNORECASE), "AC3", 50),
     (re.compile(r"\bflac\b", re.IGNORECASE), "FLAC", 50),
     (re.compile(r"\baac\b", re.IGNORECASE), "AAC", 50),
+    (re.compile(r"(?<![\w])7\.1(?![\d])"), "7.1", 52),
+    (re.compile(r"(?<![\w])5\.1(?![\d])"), "5.1", 52),
+    (re.compile(r"(?<![\w])2\.0(?![\d])"), "2.0", 52),
     (re.compile(r"\bimax\b", re.IGNORECASE), "IMAX", 60),
     (re.compile(r"\bextended\b", re.IGNORECASE), "Extended", 60),
     (re.compile(r"\bunrated\b", re.IGNORECASE), "Unrated", 60),
@@ -182,6 +190,8 @@ def _extract_badges(text: str) -> list[tuple[int, str]]:
             continue
         if label == "DTS" and "DTS-HD" in seen:
             continue
+        if label == "WEB" and ("WEB-DL" in seen or "WEBRip" in seen):
+            continue
         if label == "AC3" and ("EAC3" in seen or "DD5.1" in seen or "DDP5.1" in seen):
             continue
         if label in ("x265", "H.265") and "HEVC" in seen:
@@ -233,6 +243,8 @@ def format_media_filename(filename_or_path: str | Path) -> FormattedMediaTitle:
         found = _extract_badges(inner)
         if found:
             badge_items.extend(found)
+            return " "
+        if _SITE_GROUP_BRACKET_RE.search(inner):
             return " "
         return match.group(0)
 
@@ -399,6 +411,8 @@ def format_folder_name(folder_name_or_path: str | Path) -> FormattedFolderTitle:
         found = _extract_badges(inner)
         if found:
             badge_items.extend(found)
+            return " "
+        if _SITE_GROUP_BRACKET_RE.search(inner):
             return " "
         return match.group(0)
 
@@ -603,6 +617,7 @@ class FolderRecord:
     pref_audio_lang: str | None = None
     pref_sub_lang: str | None = None
     pref_speed: float | None = None
+    skip_seconds: int | None = None
     # Aggregated fields populated by queries
     video_count: int = 0
     watched_count: int = 0
@@ -657,6 +672,10 @@ class VideoRecord:
     audio_delay_ms: int = 0
     sub_delay_ms: int = 0
     thumb_path: str | None = None
+    intro_start_ms: int | None = None
+    intro_end_ms: int | None = None
+    intro_source: str = "none"
+    intro_scan_status: str = ""
     # Joined metadata for Continue Watching / convenience
     folder_name: str = ""
     folder_path: str = ""

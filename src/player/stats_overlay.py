@@ -10,11 +10,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QLabel,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -101,6 +102,107 @@ class SpeedHoldPill(QWidget):
         if not self.isVisible():
             self.show()
         self.raise_above_owner()
+
+    def raise_above_owner(self) -> None:
+        if self._owner_window is not None:
+            ensure_overlay_zorder(
+                int(self.winId()),
+                int(self._owner_window.winId()),
+                force_topmost=False,
+            )
+
+
+class SkipIntroPill(QWidget):
+    """Contextual clickable floating 'Skip Intro' / 'Skip Credits' pill above the bottom-right OSD."""
+
+    clicked = Signal()
+
+    def __init__(self, owner_window: QWidget) -> None:
+        super().__init__(
+            owner_window,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.NoDropShadowWindowHint,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._owner_window = owner_window
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.button = QPushButton("Skip Intro ▸▸", self)
+        self.button.setObjectName("skipIntroPillBtn")
+        self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.button.setToolTip("Skip Intro (Tab)")
+        self.button.setStyleSheet(
+            "QPushButton#skipIntroPillBtn {"
+            "  background-color: rgba(18, 22, 30, 226);"
+            "  color: #F0F4F8;"
+            "  border: 1.5px solid rgba(30, 136, 229, 220);"
+            "  border-radius: 17px;"
+            "  padding: 7px 16px;"
+            "  font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif;"
+            "  font-size: 13px;"
+            "  font-weight: 700;"
+            "}"
+            "QPushButton#skipIntroPillBtn:hover {"
+            "  background-color: rgba(0, 120, 212, 235);"
+            "  border-color: #64B5F6;"
+            "  color: #FFFFFF;"
+            "}"
+            "QPushButton#skipIntroPillBtn:pressed {"
+            "  background-color: rgba(0, 102, 184, 245);"
+            "}"
+        )
+        self.button.clicked.connect(self.clicked.emit)
+        outer.addWidget(self.button)
+        self.adjustSize()
+
+    def set_label(self, label: str) -> None:
+        clean = str(label or "Skip Intro").strip()
+        self.button.setText(f"{clean} ▸▸")
+        self.button.setToolTip(f"{clean} (Tab)")
+        self.adjustSize()
+
+    def position_above_bottom_right(
+        self,
+        surface: QWidget,
+        *,
+        right_margin: int = 20,
+        bottom_offset: int = 22,
+    ) -> None:
+        self.adjustSize()
+        tl = surface.mapToGlobal(QPoint(0, 0))
+        x = tl.x() + surface.width() - self.width() - max(8, right_margin)
+        y = tl.y() + surface.height() - self.height() - max(8, bottom_offset)
+        if self.pos() != QPoint(x, y):
+            self.move(x, y)
+        if self.isVisible():
+            self.raise_above_owner()
+
+    def show_above_bottom_right(
+        self,
+        surface: QWidget,
+        *,
+        label: str,
+        right_margin: int = 20,
+        bottom_offset: int = 22,
+    ) -> None:
+        self.set_label(label)
+        self.position_above_bottom_right(
+            surface, right_margin=right_margin, bottom_offset=bottom_offset
+        )
+        if not self.isVisible():
+            self.show()
+        self.raise_above_owner()
+
+    def hide_pill(self) -> None:
+        if self.isVisible():
+            self.hide()
 
     def raise_above_owner(self) -> None:
         if self._owner_window is not None:

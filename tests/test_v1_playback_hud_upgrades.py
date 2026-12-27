@@ -274,11 +274,18 @@ def test_chapters_and_skip_intro(qtbot, tmp_path: Path) -> None:
         assert win.player_view.skip_intro_seconds == DEFAULT_SKIP_INTRO_SECONDS
         win.db.register_external_video(str(mkv_path))
         win.play_file(str(mkv_path), start_seconds=0.0)
-        _wait_until(qtbot, lambda: len(win.player_view.controller.chapters) == 3)
+        _wait_until(
+            qtbot,
+            lambda: (
+                len(win.player_view.controller.chapters) == 3
+                and len(win.player_view._seek_slider.chapters) == 3
+            ),
+        )
 
         chapters = win.player_view.controller.chapters
         assert [c["title"] for c in chapters] == ["Cold Open", "Opening Theme", "Act One"]
-        assert win.player_view._chapters_btn.isVisible()
+        top_menu = win.player_view._build_top_more_menu()
+        assert any(a.text().startswith("Chapters (3)") for a in top_menu.actions())
 
         # SeekSlider stores chapters and resolves title at hover time + tooltip
         slider = win.player_view._seek_slider
@@ -292,14 +299,18 @@ def test_chapters_and_skip_intro(qtbot, tmp_path: Path) -> None:
         assert "Opening Theme" in slider.preview_popup.meta_label.text()
         slider.hide_preview()
 
-        # Jump next / previous chapter
+        # Jump next / previous chapter (allow libmpv's async chapter observer to settle)
         assert win.player_view.controller.seek_chapter(0, show_osd=False) is True
+        qtbot.wait(80)
         assert win.player_view.controller.current_chapter == 0
         assert win.player_view.controller.next_chapter() is True
+        qtbot.wait(80)
         assert win.player_view.controller.current_chapter == 1
         assert win.player_view.controller.next_chapter() is True
+        qtbot.wait(80)
         assert win.player_view.controller.current_chapter == 2
         assert win.player_view.controller.prev_chapter() is True
+        qtbot.wait(80)
         assert win.player_view.controller.current_chapter == 1
 
         # Settings edits skip_intro_seconds and Tab triggers jump
@@ -309,10 +320,16 @@ def test_chapters_and_skip_intro(qtbot, tmp_path: Path) -> None:
         dlg._save_and_accept()
         assert win.db.get_setting(SKIP_INTRO_SECONDS_SETTING_KEY) == "90"
 
-        # Apply updated setting to player_view
+        # Apply updated fallback setting to player_view (no permanent top-bar Skip +85s button)
+        assert not hasattr(win.player_view, "_skip_intro_btn") or win.player_view._skip_intro_btn is None
         win.player_view.set_skip_intro_seconds(90)
         assert win.player_view.skip_intro_seconds == 90
-        assert "90s" in win.player_view._skip_intro_btn.text()
+        assert win.player_view.effective_skip_seconds == 90
+
+        # Ensure playback is outside the "Opening Theme" chapter window before testing fallback Tab
+        win.player_view.controller.seek_chapter(2, show_osd=False)
+        win.player_view._update_skip_intro_pill(4.5)
+        assert not win.player_view.skip_intro_pill_visible
 
         called_seeks: list[float] = []
         orig_seek_rel = win.player_view.controller.seek_relative
@@ -320,7 +337,7 @@ def test_chapters_and_skip_intro(qtbot, tmp_path: Path) -> None:
         try:
             _send_key(win.player_view.surface, QEvent.Type.KeyPress, Qt.Key.Key_Tab)
             assert called_seeks == [90.0]
-            # Button click also triggers Skip Intro
+            # Direct call also falls back when no intro window is active
             win.player_view.skip_intro()
             assert called_seeks == [90.0, 90.0]
         finally:
