@@ -1900,14 +1900,19 @@ class PlayerView(QWidget):
         if self._eq_btn is None:
             return
         eq = self.controller.audio_equalizer
-        if eq.is_flat:
+        if not eq.enabled:
+            self._eq_btn.setText("EQ Off")
+            self._eq_btn.setProperty("activeState", False)
+            self._eq_btn.setToolTip(f"Audio Equalizer bypassed ({eq.preset_name})")
+        elif eq.is_flat:
             self._eq_btn.setText("EQ")
             self._eq_btn.setProperty("activeState", False)
             self._eq_btn.setToolTip("Audio Equalizer (Flat)")
         else:
             self._eq_btn.setText("EQ*")
             self._eq_btn.setProperty("activeState", True)
-            self._eq_btn.setToolTip(f"Audio Equalizer ({eq.preset_name})")
+            preamp_note = f", preamp {eq.preamp_db:g} dB" if eq.preamp_db < 0 else ""
+            self._eq_btn.setToolTip(f"Audio Equalizer ({eq.preset_name}{preamp_note})")
         _repolish(self._eq_btn)
 
     def _update_audio_button(self) -> None:

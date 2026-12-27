@@ -313,15 +313,35 @@ def test_full_player_spec_e2e(qtbot, tmp_path: Path, app_appdata: Path, media_bu
         epop = pv._eq_popup
         assert epop.isVisible() and pv._menu_open is True
         assert _is_hwnd_above(int(epop.winId()), owner_hwnd)
-        for preset in ("Movie", "Voice Clarity", "Bass Boost", "Flat"):
+        for preset in ("Cinema", "Vocal/Dialogue", "Bass Boost", "Rock", "Pop", "Treble Boost", "Flat"):
             epop._preset_buttons[preset].click()
             qtbot.wait(80)
             snap = c.get_snapshot()
             labels = [f.get("label") for f in snap["af"] if isinstance(f, dict)]
             assert "keep_me" in labels
-            assert (("mx_eq" in labels) == (preset != "Flat"))
+            assert "mx_eq" not in labels
+            assert (("velo_eq" in labels) == (preset != "Flat"))
+            if preset != "Flat":
+                assert labels.index("velo_eq") < labels.index("keep_me")
             assert abs(snap["volume"] - 180.0) < 0.5
             assert snap["audio_delay_ms"] == 250
+        # Bypass toggle removes @velo_eq while preserving band sliders and @keep_me
+        epop._preset_buttons["Bass Boost"].click()
+        qtbot.wait(60)
+        epop.enable_btn.click()
+        qtbot.wait(60)
+        snap = c.get_snapshot()
+        labels = [f.get("label") for f in snap["af"] if isinstance(f, dict)]
+        assert "keep_me" in labels and "velo_eq" not in labels
+        assert snap["eq_enabled"] is False and snap["eq_preset"] == "Bass Boost"
+        assert pv._eq_btn.text() == "EQ Off"
+        epop.enable_btn.click()
+        qtbot.wait(60)
+        snap = c.get_snapshot()
+        labels = [f.get("label") for f in snap["af"] if isinstance(f, dict)]
+        assert "velo_eq" in labels and "keep_me" in labels and snap["eq_enabled"] is True
+        epop._preset_buttons["Flat"].click()
+        qtbot.wait(60)
         c._mpv.command("af", "remove", "@keep_me")
         epop.dismiss()
 

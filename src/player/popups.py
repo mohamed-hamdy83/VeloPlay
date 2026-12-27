@@ -512,22 +512,36 @@ class AudioEqualizerPopup(OverlayPopup):
         super().__init__(owner_window, "Audio Equalizer")
         self.setMinimumWidth(468)
         self._updating = False
+        self._enabled = True
         self._sliders: list[EqualizerBandSlider] = []
         self._gain_labels: list[QLabel] = []
         self._preset_buttons: dict[str, QPushButton] = {}
 
-        # Preset badge next to header title
+        # Preset badge and On/Off bypass toggle in header
         self.preset_badge = QLabel("Flat")
         self.preset_badge.setObjectName("badgeRes")
         self.header_layout.insertWidget(1, self.preset_badge)
 
-        # Preset selector pills
-        preset_row = QHBoxLayout()
-        preset_row.setContentsMargins(0, 0, 0, 0)
-        preset_row.setSpacing(6)
+        self.enable_btn = QPushButton("On")
+        self.enable_btn.setObjectName("segmentBtn")
+        self.enable_btn.setCheckable(True)
+        self.enable_btn.setChecked(True)
+        self.enable_btn.setFixedWidth(48)
+        self.enable_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.enable_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.enable_btn.setToolTip("Toggle Audio Equalizer On / Off (keeps custom band levels)")
+        self.enable_btn.clicked.connect(self._on_enable_toggled)
+        self.header_layout.insertWidget(2, self.enable_btn)
+
+        # Preset selector pills in a compact 2-row grid
+        preset_grid = QGridLayout()
+        preset_grid.setContentsMargins(0, 0, 0, 0)
+        preset_grid.setHorizontalSpacing(6)
+        preset_grid.setVerticalSpacing(6)
         self._preset_group = QButtonGroup(self)
         self._preset_group.setExclusive(False)
-        for name in EQ_PRESET_NAMES:
+        cols = 4
+        for idx, name in enumerate(EQ_PRESET_NAMES):
             btn = QPushButton(name)
             btn.setObjectName("segmentBtn")
             btn.setCheckable(True)
@@ -536,9 +550,8 @@ class AudioEqualizerPopup(OverlayPopup):
             btn.clicked.connect(lambda _checked, preset=name: self._on_preset_clicked(preset))
             self._preset_buttons[name] = btn
             self._preset_group.addButton(btn)
-            preset_row.addWidget(btn)
-        preset_row.addStretch(1)
-        self._card_layout.addLayout(preset_row)
+            preset_grid.addWidget(btn, idx // cols, idx % cols)
+        self._card_layout.addLayout(preset_grid)
 
         # 10-band vertical sliders grid with left dB scale
         bands_grid = QGridLayout()
@@ -592,7 +605,7 @@ class AudioEqualizerPopup(OverlayPopup):
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(8)
-        hint = QLabel("Live lavfi EQ · preserves audio delay & 200% boost")
+        hint = QLabel("Live @velo_eq filter · headroom & limiter · preserves delay & boost")
         hint.setObjectName("tinyMuted")
 
         self.reset_btn = QPushButton("Reset")
@@ -607,12 +620,16 @@ class AudioEqualizerPopup(OverlayPopup):
         self.set_equalizer(initial or AudioEqualizer(), emit_signal=False)
 
     def current_equalizer(self) -> AudioEqualizer:
-        return AudioEqualizer(gains=tuple(s.value() for s in self._sliders)).normalized()
+        return AudioEqualizer(
+            gains=tuple(s.value() for s in self._sliders),
+            enabled=self._enabled,
+        ).normalized()
 
     def set_equalizer(self, eq: AudioEqualizer, *, emit_signal: bool = False) -> None:
         norm = eq.normalized()
         self._updating = True
         try:
+            self._enabled = norm.enabled
             for idx, gain in enumerate(norm.gains):
                 self._sliders[idx].setValue(gain)
                 self._update_gain_label(idx, gain)
@@ -625,7 +642,9 @@ class AudioEqualizerPopup(OverlayPopup):
     def _update_gain_label(self, idx: int, gain: int) -> None:
         lbl = self._gain_labels[idx]
         lbl.setText(f"{gain:+d}" if gain != 0 else "0")
-        if gain >= 6:
+        if not self._enabled:
+            lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; background: transparent;")
+        elif gain >= 6:
             lbl.setStyleSheet(f"color: {WARNING_AMBER}; font-size: 10px; font-weight: 600; background: transparent;")
         elif gain != 0:
             lbl.setStyleSheet("color: #64B5F6; font-size: 10px; font-weight: 600; background: transparent;")
@@ -634,22 +653,39 @@ class AudioEqualizerPopup(OverlayPopup):
 
     def _sync_preset_state(self, eq: AudioEqualizer) -> None:
         preset = eq.preset_name
-        self.preset_badge.setText(preset)
+        self.enable_btn.setChecked(eq.enabled)
+        self.enable_btn.setText("On" if eq.enabled else "Off")
+        self.preset_badge.setText(f"{preset} (Off)" if not eq.enabled else preset)
         for name, btn in self._preset_buttons.items():
-            btn.setChecked(name == preset)
-        self.reset_btn.setEnabled(not eq.is_flat)
+            btn.setChecked(eq.enabled and name == preset)
+        self.reset_btn.setEnabled(not eq.is_flat or not eq.enabled)
+
+    def _on_enable_toggled(self, checked: bool) -> None:
+        if self._updating:
+            return
+        self._enabled = bool(checked)
+        for idx in range(len(self._sliders)):
+            self._update_gain_label(idx, self._sliders[idx].value())
+        eq = self.current_equalizer()
+        self._sync_preset_state(eq)
+        self.equalizer_changed.emit(eq)
 
     def _on_band_changed(self, idx: int) -> None:
         if self._updating:
             return
-        gain = self._sliders[idx].value()
-        self._update_gain_label(idx, gain)
+        # Adjusting a band while bypassed automatically re-enables EQ for immediate feedback.
+        if not self._enabled:
+            self._enabled = True
+            for i in range(len(self._sliders)):
+                self._update_gain_label(i, self._sliders[i].value())
+        else:
+            self._update_gain_label(idx, self._sliders[idx].value())
         eq = self.current_equalizer()
         self._sync_preset_state(eq)
         self.equalizer_changed.emit(eq)
 
     def _on_preset_clicked(self, preset_name: str) -> None:
-        self.set_equalizer(AudioEqualizer.from_preset(preset_name), emit_signal=True)
+        self.set_equalizer(AudioEqualizer.from_preset(preset_name, enabled=True), emit_signal=True)
 
 
 class SleepTimerPopup(OverlayPopup):

@@ -1340,28 +1340,32 @@ class MpvController(QObject):
         self.set_video_adjustments(VideoAdjustments(), show_osd=show_osd)
 
     # ------------------------------------------------------------------
-    # Multi-Band Audio Equalizer (labeled @mx_eq lavfi filter)
+    # Multi-Band Audio Equalizer (labeled @velo_eq lavfi filter)
     # ------------------------------------------------------------------
     def set_audio_equalizer(
         self, equalizer: AudioEqualizer, show_osd: bool = False
     ) -> None:
-        """Apply 10-band EQ via labeled af `@mx_eq:lavfi=[equalizer=...]` without touching delay or volume."""
+        """Atomically apply/update/remove labeled `@velo_eq` without clobbering other filters."""
         norm = equalizer.normalized()
         self._audio_equalizer = norm
         if self._mpv is not None:
             try:
-                existing_af = self._mpv.af or []
-                has_eq = any(
-                    isinstance(item, dict) and item.get("label") == EQ_FILTER_LABEL
-                    for item in existing_af
-                )
-                if has_eq:
-                    self._mpv.command("af", "remove", f"@{EQ_FILTER_LABEL}")
                 entry = norm.build_af_entry()
                 if entry is not None:
-                    self._mpv.command("af", "add", entry)
+                    # `af pre` replaces an existing @velo_eq entry in place with zero duplicate
+                    # and zero intermediate removal stutter, while ordering EQ before @velo_norm.
+                    self._mpv.command("af", "pre", entry)
+                else:
+                    existing_af = self._mpv.af or []
+                    has_eq = any(
+                        isinstance(item, dict) and item.get("label") == EQ_FILTER_LABEL
+                        for item in existing_af
+                    )
+                    if has_eq:
+                        self._mpv.command("af", "remove", f"@{EQ_FILTER_LABEL}")
                 if show_osd:
-                    self.show_osd(f"EQ: {norm.preset_name}", 1100)
+                    label = "Off" if not norm.enabled else norm.preset_name
+                    self.show_osd(f"EQ: {label}", 1100)
             except Exception as exc:
                 log.warning("Failed to apply audio equalizer (%s): %s", norm.preset_name, exc)
         self.audio_equalizer_changed.emit(norm)
@@ -1454,6 +1458,7 @@ class MpvController(QObject):
                 "saturation": float(self._mpv.saturation or 0.0),
                 "gamma": float(self._mpv.gamma or 0.0),
                 "video_adjustments": self._video_adjustments.to_dict(),
+                "eq_enabled": self._audio_equalizer.enabled,
                 "eq_preset": self._audio_equalizer.preset_name,
                 "eq_gains": list(self._audio_equalizer.gains),
                 "af": list(self._mpv.af or []),

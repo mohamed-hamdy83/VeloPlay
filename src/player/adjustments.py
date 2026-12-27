@@ -24,16 +24,28 @@ EQ_BAND_FREQUENCIES: tuple[int, ...] = (31, 62, 125, 250, 500, 1000, 2000, 4000,
 EQ_BAND_LABELS: tuple[str, ...] = ("31", "62", "125", "250", "500", "1K", "2K", "4K", "8K", "16K")
 EQ_GAIN_MIN = -12
 EQ_GAIN_MAX = 12
-EQ_FILTER_LABEL = "mx_eq"
+EQ_FILTER_LABEL = "velo_eq"
+EQ_PREAMP_THRESHOLD_DB = 3
+EQ_PREAMP_SLOPE = 0.4
+EQ_PREAMP_MAX_DB = 4.5
+EQ_LIMITER_THRESHOLD_DB = 4
 
 # Preset definitions (band gains in dB matching EQ_BAND_FREQUENCIES order)
 EQ_PRESETS: dict[str, tuple[int, ...]] = {
     "Flat": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    "Movie": (4, 3, 2, 0, -1, 0, 1, 3, 3, 2),
-    "Voice Clarity": (-4, -3, -2, 0, 2, 4, 4, 2, 0, -1),
-    "Bass Boost": (7, 6, 4, 2, 0, 0, 0, 0, 0, 0),
+    "Bass Boost": (8, 10, 7, 3, 0, -1, -1, 0, 1, 2),
+    "Vocal/Dialogue": (-9, -8, -5, -1, 3, 7, 8, 5, 0, -4),
+    "Cinema": (7, 6, 4, 1, -2, 1, 3, 5, 6, 4),
+    "Rock": (6, 5, 3, 0, -2, -1, 2, 5, 6, 5),
+    "Pop": (3, 4, 2, 0, 2, 3, 3, 2, 4, 5),
+    "Treble Boost": (-2, -2, -1, 0, 0, 1, 4, 7, 9, 10),
 }
 EQ_PRESET_NAMES: tuple[str, ...] = tuple(EQ_PRESETS.keys())
+
+_EQ_PRESET_ALIASES: dict[str, str] = {
+    "Movie": "Cinema",
+    "Voice Clarity": "Vocal/Dialogue",
+}
 
 
 def _clamp_int(value: Any, low: int, high: int, default: int = 0) -> int:
@@ -108,6 +120,7 @@ class AudioEqualizer:
     """10-band graphic equalizer model serialized to libmpv `lavfi=[equalizer=...]`."""
 
     gains: tuple[int, ...] = (0,) * len(EQ_BAND_FREQUENCIES)
+    enabled: bool = True
 
     def normalized(self) -> AudioEqualizer:
         count = len(EQ_BAND_FREQUENCIES)
@@ -115,12 +128,29 @@ class AudioEqualizer:
         while len(items) < count:
             items.append(0)
         return AudioEqualizer(
-            gains=tuple(_clamp_int(g, EQ_GAIN_MIN, EQ_GAIN_MAX) for g in items)
+            gains=tuple(_clamp_int(g, EQ_GAIN_MIN, EQ_GAIN_MAX) for g in items),
+            enabled=bool(self.enabled),
         )
 
     @property
     def is_flat(self) -> bool:
         return all(g == 0 for g in self.normalized().gains)
+
+    @property
+    def is_active(self) -> bool:
+        norm = self.normalized()
+        return norm.enabled and not norm.is_flat
+
+    @property
+    def preamp_db(self) -> float:
+        """Automatic negative headroom compensation when positive gains are high."""
+        norm = self.normalized()
+        if not norm.enabled:
+            return 0.0
+        max_pos = max(0, max(norm.gains))
+        if max_pos < EQ_PREAMP_THRESHOLD_DB:
+            return 0.0
+        return -round(min(max_pos * EQ_PREAMP_SLOPE, EQ_PREAMP_MAX_DB), 1)
 
     @property
     def preset_name(self) -> str:
@@ -131,26 +161,45 @@ class AudioEqualizer:
         return "Custom"
 
     def with_band(self, index: int, gain_db: int) -> AudioEqualizer:
-        gains = list(self.normalized().gains)
+        norm = self.normalized()
+        gains = list(norm.gains)
         if 0 <= index < len(gains):
             gains[index] = _clamp_int(gain_db, EQ_GAIN_MIN, EQ_GAIN_MAX)
-        return AudioEqualizer(gains=tuple(gains))
+        return AudioEqualizer(gains=tuple(gains), enabled=norm.enabled)
+
+    def with_enabled(self, enabled: bool) -> AudioEqualizer:
+        norm = self.normalized()
+        return AudioEqualizer(gains=norm.gains, enabled=bool(enabled))
 
     @classmethod
-    def from_preset(cls, name: str) -> AudioEqualizer:
-        gains = EQ_PRESETS.get(name, EQ_PRESETS["Flat"])
-        return cls(gains=tuple(gains))
+    def from_preset(cls, name: str, *, enabled: bool = True) -> AudioEqualizer:
+        canonical = _EQ_PRESET_ALIASES.get(name, name)
+        gains = EQ_PRESETS.get(canonical, EQ_PRESETS["Flat"])
+        return cls(gains=tuple(gains), enabled=bool(enabled))
 
     def build_lavfi_graph(self) -> str:
-        """Build comma-separated FFmpeg equalizer filter chain for non-zero bands."""
+        """Build comma-separated FFmpeg equalizer filter chain with headroom & soft limiter."""
+        norm = self.normalized()
+        if not norm.enabled:
+            return ""
+        band_parts = [
+            f"equalizer=f={freq}:t=o:w=1:g={gain}"
+            for freq, gain in zip(EQ_BAND_FREQUENCIES, norm.gains)
+            if gain != 0
+        ]
+        if not band_parts:
+            return ""
         parts: list[str] = []
-        for freq, gain in zip(EQ_BAND_FREQUENCIES, self.normalized().gains):
-            if gain != 0:
-                parts.append(f"equalizer=f={freq}:t=o:w=1:g={gain}")
+        preamp = norm.preamp_db
+        if preamp < 0.0:
+            parts.append(f"volume={preamp:g}dB")
+        parts.extend(band_parts)
+        if max(norm.gains) >= EQ_LIMITER_THRESHOLD_DB:
+            parts.append("alimiter=limit=0.95:attack=5:release=50:level=false")
         return ",".join(parts)
 
     def build_af_entry(self) -> str | None:
-        """Return labeled libmpv af entry (`@mx_eq:lavfi=[...]`) or None when flat."""
+        """Return labeled libmpv af entry (`@velo_eq:lavfi=[...]`) or None when flat/disabled."""
         graph = self.build_lavfi_graph()
         if not graph:
             return None
@@ -159,6 +208,7 @@ class AudioEqualizer:
     def to_dict(self) -> dict[str, Any]:
         norm = self.normalized()
         return {
+            "enabled": norm.enabled,
             "preset": norm.preset_name,
             "bands": {str(freq): gain for freq, gain in zip(EQ_BAND_FREQUENCIES, norm.gains)},
         }
@@ -167,19 +217,25 @@ class AudioEqualizer:
     def from_dict(cls, data: dict[str, Any] | None) -> AudioEqualizer:
         if not isinstance(data, dict):
             return cls()
+        enabled = bool(data.get("enabled", True))
         raw_bands = data.get("bands")
         if isinstance(raw_bands, dict):
             gains = tuple(
                 _clamp_int(raw_bands.get(str(freq), 0), EQ_GAIN_MIN, EQ_GAIN_MAX)
                 for freq in EQ_BAND_FREQUENCIES
             )
-            return cls(gains=gains)
+            return cls(gains=gains, enabled=enabled)
         if isinstance(raw_bands, list):
-            return cls(gains=tuple(_clamp_int(g, EQ_GAIN_MIN, EQ_GAIN_MAX) for g in raw_bands)).normalized()
+            return cls(
+                gains=tuple(_clamp_int(g, EQ_GAIN_MIN, EQ_GAIN_MAX) for g in raw_bands),
+                enabled=enabled,
+            ).normalized()
         preset = data.get("preset")
-        if isinstance(preset, str) and preset in EQ_PRESETS:
-            return cls.from_preset(preset)
-        return cls()
+        if isinstance(preset, str):
+            canonical = _EQ_PRESET_ALIASES.get(preset, preset)
+            if canonical in EQ_PRESETS:
+                return cls.from_preset(canonical, enabled=enabled)
+        return cls(enabled=enabled)
 
 
 def load_video_adjustments(db: Any) -> VideoAdjustments:
