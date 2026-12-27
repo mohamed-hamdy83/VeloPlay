@@ -26,9 +26,11 @@ from send2trash import send2trash
 from src.config import APP_NAME, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, get_app_icon_path
 from src.database.db import LibraryDatabase
 from src.library.models import (
+    FolderRecord,
     VideoRecord,
     format_display_filename,
     format_display_folder_name,
+    format_file_size,
     normalize_fs_path,
 )
 from src.library.scanner import LibraryScanner, scan_folder_immediate
@@ -55,6 +57,7 @@ from src.player.smtc import (
 from src.player.subtitles import load_subtitle_style, save_subtitle_style
 from src.services.single_instance import SingleInstanceServer
 from src.ui.dialogs import (
+    BatchDeleteConfirmDialog,
     FolderDropDialog,
     LibraryStatsDialog,
     RenameVideoDialog,
@@ -68,7 +71,12 @@ from src.ui.subtitle_dialogs import (
     SettingsDialog,
     SubtitleStyleDialog,
 )
-from src.win32_utils import apply_dark_titlebar, bring_window_to_front, open_in_explorer
+from src.win32_utils import (
+    apply_dark_titlebar,
+    bring_window_to_front,
+    move_to_recycle_bin,
+    open_in_explorer,
+)
 
 log = logging.getLogger(__name__)
 
@@ -186,6 +194,7 @@ class MainWindow(QMainWindow):
         self._had_media_playback = False
         self._last_media_action_ts: dict[str, float] = {}
         self._closing = False
+        self._signals_disconnected = False
 
         # Sleep Timer state (monotonic deadline avoids clock-drift issues)
         self._sleep_mode: str = ""  # "" | "duration" | "episode"
@@ -347,12 +356,14 @@ class MainWindow(QMainWindow):
         self.library_view.folder_resume_requested.connect(self.resume_folder)
         self.library_view.video_play_requested.connect(self._play_video_record)
         self.library_view.explorer_requested.connect(open_in_explorer)
+        self.library_view.delete_folders_batch_requested.connect(self.delete_folders_to_recycle_bin)
 
         # Folder Detail View
         self.folder_view.back_requested.connect(self.show_library_view)
         self.folder_view.play_video_requested.connect(self._play_video_record_with_playlist)
         self.folder_view.rename_video_requested.connect(self.rename_video)
         self.folder_view.delete_video_requested.connect(self.delete_video_to_recycle_bin)
+        self.folder_view.delete_videos_batch_requested.connect(self.delete_videos_to_recycle_bin)
         self.folder_view.explorer_requested.connect(open_in_explorer)
 
         # Player View
@@ -989,6 +1000,122 @@ class MainWindow(QMainWindow):
 
         self.db.delete_video_record(video.id)
 
+    def _unload_active_player(self) -> None:
+        self._mini_pip_pos = None
+        self._exit_mini_pip(hide_player=True)
+        self.player_view.stop_and_clear()
+        self.library_view.return_btn.setVisible(False)
+        if self.stack.currentIndex() == self.PAGE_PLAYER:
+            self._on_player_back()
+
+    @staticmethod
+    def _is_path_in_folders(candidate_path: str, folder_paths: list[str]) -> bool:
+        cand_norm = os.path.normcase(os.path.normpath(candidate_path))
+        for folder in folder_paths:
+            f_norm = os.path.normcase(os.path.normpath(folder))
+            try:
+                if os.path.commonpath([cand_norm, f_norm]) == f_norm:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _confirm_batch_delete(
+        self,
+        title: str,
+        summary_text: str,
+        item_lines: list[str],
+        warning_text: str = "",
+    ) -> bool:
+        dlg = BatchDeleteConfirmDialog(
+            title=title,
+            summary_text=summary_text,
+            item_lines=item_lines,
+            warning_text=warning_text,
+            parent=self,
+        )
+        return dlg.exec() == BatchDeleteConfirmDialog.DialogCode.Accepted
+
+    def delete_videos_to_recycle_bin(self, videos: list[VideoRecord]) -> None:
+        if not videos:
+            return
+        total_size = sum(max(0, int(v.file_size)) for v in videos)
+        noun = "video" if len(videos) == 1 else "videos"
+        preview = [
+            f"{v.filename}  ({format_file_size(v.file_size)})" for v in videos
+        ]
+        confirmed = self._confirm_batch_delete(
+            title="Delete Videos to Recycle Bin",
+            summary_text=f"Move {len(videos)} {noun} ({format_file_size(total_size)}) to the Recycle Bin?",
+            item_lines=preview,
+        )
+        if not confirmed:
+            return
+
+        target_keys = {os.path.normcase(os.path.normpath(v.path)) for v in videos}
+        cur_playing = self.player_view.controller.current_path
+        if cur_playing and os.path.normcase(os.path.normpath(cur_playing)) in target_keys:
+            self._unload_active_player()
+
+        ok, code, aborted = move_to_recycle_bin(
+            [v.path for v in videos], hwnd=int(self.winId())
+        )
+        deleted_ids = [v.id for v in videos if not Path(v.path).exists()]
+        failed = [v.filename for v in videos if Path(v.path).exists()]
+        if deleted_ids:
+            self.db.delete_videos_batch(deleted_ids)
+        self.folder_view.clear_selection()
+        if (not ok or failed) and not aborted:
+            detail = "\n".join(failed[:10]) if failed else f"Win32 error code: {code}"
+            QMessageBox.warning(
+                self,
+                "Delete Incomplete",
+                f"Some files could not be moved to the Recycle Bin:\n{detail}",
+            )
+
+    def delete_folders_to_recycle_bin(self, folders: list[FolderRecord]) -> None:
+        if not folders:
+            return
+        total_videos = sum(max(0, int(f.video_count)) for f in folders)
+        total_size = sum(max(0, int(f.total_size)) for f in folders)
+        f_noun = "folder" if len(folders) == 1 else "folders"
+        v_noun = "video" if total_videos == 1 else "videos"
+        preview = [
+            f"{format_display_folder_name(f.name)}  ({f.video_count} videos · {format_file_size(f.total_size)})"
+            for f in folders
+        ]
+        confirmed = self._confirm_batch_delete(
+            title="Delete Folders to Recycle Bin",
+            summary_text=(
+                f"Move {len(folders)} {f_noun} ({total_videos} {v_noun}, "
+                f"{format_file_size(total_size)}) to the Recycle Bin?"
+            ),
+            item_lines=preview,
+            warning_text="All videos and subfolders inside the selected folders will be moved to the Recycle Bin.",
+        )
+        if not confirmed:
+            return
+
+        cur_playing = self.player_view.controller.current_path
+        if cur_playing and self._is_path_in_folders(cur_playing, [f.path for f in folders]):
+            self._unload_active_player()
+
+        ok, code, aborted = move_to_recycle_bin(
+            [f.path for f in folders], hwnd=int(self.winId())
+        )
+        deleted_ids = [f.id for f in folders if not Path(f.path).exists()]
+        failed = [f.name for f in folders if Path(f.path).exists()]
+        if deleted_ids:
+            self.db.delete_folders_batch(deleted_ids)
+        self.library_view.clear_selection()
+        if (not ok or failed) and not aborted:
+            detail = "\n".join(failed[:10]) if failed else f"Win32 error code: {code}"
+            QMessageBox.warning(
+                self,
+                "Delete Incomplete",
+                f"Some folders could not be moved to the Recycle Bin:\n{detail}",
+            )
+
     # ------------------------------------------------------------------
     # Navigation & Playback
     # ------------------------------------------------------------------
@@ -1089,6 +1216,7 @@ class MainWindow(QMainWindow):
 
     def show_library_view(self) -> None:
         self._prepare_for_non_player_view()
+        self.folder_view.clear_selection()
         self.stack.setCurrentIndex(self.PAGE_LIBRARY)
         self.setWindowTitle(APP_NAME)
         self.library_view.return_btn.setVisible(self.player_view.controller.current_path is not None)
@@ -1099,6 +1227,7 @@ class MainWindow(QMainWindow):
 
     def show_folder_view(self, folder_id: int) -> None:
         self._prepare_for_non_player_view()
+        self.library_view.clear_selection()
         self.folder_view.open_folder(folder_id)
         self.stack.setCurrentIndex(self.PAGE_FOLDER)
         folder = self.db.get_folder_by_id(folder_id)
@@ -1115,6 +1244,8 @@ class MainWindow(QMainWindow):
         cur = self.stack.currentIndex()
         if cur != self.PAGE_PLAYER:
             self._return_page = cur
+        self.library_view.clear_selection()
+        self.folder_view.clear_selection()
         self._exit_mini_pip(hide_player=False)
         self.stack.setCurrentIndex(self.PAGE_PLAYER)
         self._sync_player_view_geometry()
@@ -1241,6 +1372,8 @@ class MainWindow(QMainWindow):
         audio_delay_ms = db_video.audio_delay_ms if db_video is not None else 0
         sub_delay_ms = db_video.sub_delay_ms if db_video is not None else 0
 
+        self.library_view.clear_selection()
+        self.folder_view.clear_selection()
         self._exit_mini_pip(hide_player=False)
         self.stack.setCurrentIndex(self.PAGE_PLAYER)
         self._sync_player_view_geometry()
@@ -1620,5 +1753,15 @@ class MainWindow(QMainWindow):
             self.library_view._refresh_timer.stop()
         if hasattr(self.folder_view, "_refresh_timer"):
             self.folder_view._refresh_timer.stop()
+        if not self._signals_disconnected:
+            self._signals_disconnected = True
+            try:
+                self.scanner.scan_results_ready.disconnect(self.db.apply_scan_results)
+                self.scanner.single_folder_results_ready.disconnect(self.db.apply_single_folder_results)
+                self.scanner.metadata_ready.disconnect(self.db.on_metadata_ready)
+                self.scanner.thumbnail_ready.disconnect(self.db.on_thumbnail_ready)
+                self.db.metadata_needed.disconnect(self.scanner.queue_metadata)
+            except Exception:
+                pass
         self.db.close()
         super().closeEvent(event)

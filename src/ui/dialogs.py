@@ -104,6 +104,7 @@ class RootFoldersDialog(QDialog):
         super().showEvent(event)
         apply_dark_titlebar(int(self.winId()))
 
+
     def _reload(self) -> None:
         self.list_widget.clear()
         for root in self._db.get_root_folders():
@@ -204,6 +205,7 @@ class RenameVideoDialog(QDialog):
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         apply_dark_titlebar(int(self.winId()))
+
 
     def _show_error(self, msg: str) -> None:
         self.error_lbl.setText(msg)
@@ -328,6 +330,7 @@ class WatchLaterDialog(QDialog):
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         apply_dark_titlebar(int(self.winId()))
+
 
     def _selected_video_id(self) -> int | None:
         item = self.list_widget.currentItem()
@@ -570,6 +573,7 @@ class LibraryStatsDialog(QDialog):
         apply_dark_titlebar(int(self.winId()))
 
 
+
 class FolderDropDialog(QDialog):
     """Prompt when a user drops a directory onto VeloPlay."""
 
@@ -629,6 +633,75 @@ class FolderDropDialog(QDialog):
     def _pick(self, action: str) -> None:
         self.choice = action
         self.accept()
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        apply_dark_titlebar(int(self.winId()))
+
+class BatchDeleteConfirmDialog(QDialog):
+    """Dark-themed confirmation dialog for moving multiple videos/folders to Recycle Bin."""
+
+    def __init__(
+        self,
+        title: str,
+        summary_text: str,
+        item_lines: list[str],
+        warning_text: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        icon_path = get_app_icon_path()
+        if icon_path is not None:
+            self.setWindowIcon(QIcon(str(icon_path)))
+        self.setMinimumWidth(480)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
+
+        summary_lbl = QLabel(summary_text)
+        summary_lbl.setObjectName("sectionTitle")
+        summary_lbl.setWordWrap(True)
+        layout.addWidget(summary_lbl)
+
+        if warning_text:
+            warn_lbl = QLabel(warning_text)
+            warn_lbl.setStyleSheet(
+                "color: #FFD27D; background-color: rgba(245, 166, 35, 0.14); "
+                "border: 1px solid rgba(245, 166, 35, 0.45); border-radius: 6px; padding: 8px 10px;"
+            )
+            warn_lbl.setWordWrap(True)
+            layout.addWidget(warn_lbl)
+
+        preview_list = QListWidget()
+        preview_list.setMaximumHeight(180)
+        preview_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        for line in item_lines[:100]:
+            preview_list.addItem(line)
+        if len(item_lines) > 100:
+            preview_list.addItem(f"… and {len(item_lines) - 100} more")
+        layout.addWidget(preview_list)
+
+        note_lbl = QLabel("Items will be moved to the Windows Recycle Bin (recoverable).")
+        note_lbl.setObjectName("tinyMuted")
+        layout.addWidget(note_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.clicked.connect(self.reject)
+        self.cancel_btn.setDefault(True)
+
+        self.confirm_btn = QPushButton("Move to Recycle Bin")
+        self.confirm_btn.setObjectName("dangerBtn")
+        self.confirm_btn.clicked.connect(self.accept)
+
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.confirm_btn)
+        layout.addLayout(btn_row)
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -19,6 +21,7 @@ from src.database.db import LibraryDatabase
 from src.library.models import VideoRecord, format_folder_name, format_total_duration_ms
 from src.ui.library_cards import VideoCard
 from src.ui.library_view import _ResponsiveCardsHost
+from src.ui.selection import SelectionState
 
 VIDEO_SORT_OPTIONS = [
     ("Name", "name"),
@@ -36,6 +39,7 @@ class FolderDetailView(QWidget):
     play_video_requested = Signal(object, bool, list)  # VideoRecord, resume, playlist[VideoRecord]
     rename_video_requested = Signal(object)  # VideoRecord
     delete_video_requested = Signal(object)  # VideoRecord
+    delete_videos_batch_requested = Signal(list)  # list[VideoRecord]
     explorer_requested = Signal(str)  # path
 
     def __init__(self, db: LibraryDatabase, parent: QWidget | None = None) -> None:
@@ -43,6 +47,8 @@ class FolderDetailView(QWidget):
         self._db = db
         self._folder_id: int | None = None
         self._current_videos: list[VideoRecord] = []
+        self._video_cards_by_id: dict[int, VideoCard] = {}
+        self._selection = SelectionState()
 
         self._view_mode = self._db.get_setting("view_mode", "grid")
         if self._view_mode not in ("grid", "list"):
@@ -56,6 +62,63 @@ class FolderDetailView(QWidget):
         self._refresh_timer.timeout.connect(self.refresh)
 
         self._build_ui()
+        self._setup_selection_shortcuts()
+
+    def _setup_selection_shortcuts(self) -> None:
+        self._select_all_sc = QShortcut(QKeySequence("Ctrl+A"), self)
+        self._select_all_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._select_all_sc.activated.connect(self._on_ctrl_a)
+
+        self._clear_sel_sc = QShortcut(QKeySequence("Escape"), self)
+        self._clear_sel_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._clear_sel_sc.activated.connect(self.clear_selection)
+
+    def _on_ctrl_a(self) -> None:
+        # Preserve native Ctrl+A text selection inside search_input.
+        if self.search_input.hasFocus():
+            self.search_input.selectAll()
+            return
+        self.select_all_visible()
+
+    @property
+    def selected_video_ids(self) -> set[int]:
+        return set(self._selection.selected_ids)
+
+    @property
+    def is_selection_mode(self) -> bool:
+        return self._selection.selection_mode
+
+    def get_selected_videos(self) -> list[VideoRecord]:
+        by_id = {v.id: v for v in self._current_videos}
+        return [
+            by_id[vid]
+            for vid in self._selection.ordered_selected_ids([v.id for v in self._current_videos])
+            if vid in by_id
+        ]
+
+    def set_selection_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self._selection.selection_mode = enabled
+        if not enabled and not self._selection.has_selection:
+            self._selection.anchor_id = None
+        self.select_btn.blockSignals(True)
+        self.select_btn.setChecked(enabled)
+        self.select_btn.blockSignals(False)
+        self._sync_selection_ui()
+
+    def select_all_visible(self) -> None:
+        visible_ids = [v.id for v in self._current_videos]
+        if not visible_ids:
+            return
+        self._selection.select_all(visible_ids)
+        self._sync_selection_ui()
+
+    def clear_selection(self) -> None:
+        self._selection.clear()
+        self.select_btn.blockSignals(True)
+        self.select_btn.setChecked(False)
+        self.select_btn.blockSignals(False)
+        self._sync_selection_ui()
 
     @property
     def folder_id(self) -> int | None:
@@ -134,6 +197,12 @@ class FolderDetailView(QWidget):
         self.list_btn.setChecked(self._view_mode == "list")
         self.list_btn.clicked.connect(lambda: self._set_view_mode("list"))
 
+        self.select_btn = QPushButton("Select")
+        self.select_btn.setObjectName("headerBtn")
+        self.select_btn.setCheckable(True)
+        self.select_btn.setToolTip("Toggle multi-selection mode (Esc to exit, Ctrl+A to select all)")
+        self.select_btn.clicked.connect(self.set_selection_mode)
+
         self.resume_folder_btn = QPushButton("▶ Resume")
         self.resume_folder_btn.setObjectName("primaryBtn")
         self.resume_folder_btn.clicked.connect(self._on_resume_folder_clicked)
@@ -150,9 +219,60 @@ class FolderDetailView(QWidget):
         h_layout.addWidget(self.sort_dir_btn)
         h_layout.addWidget(self.grid_btn)
         h_layout.addWidget(self.list_btn)
+        h_layout.addWidget(self.select_btn)
         h_layout.addWidget(self.explorer_btn)
         h_layout.addWidget(self.resume_folder_btn)
         root.addWidget(header)
+
+        # --- Docked Batch Action Bar (visible when >= 1 video is selected) ---
+        self.batch_bar = QFrame()
+        self.batch_bar.setObjectName("batchActionBar")
+        self.batch_bar.setVisible(False)
+        b_layout = QHBoxLayout(self.batch_bar)
+        b_layout.setContentsMargins(14, 8, 14, 8)
+        b_layout.setSpacing(8)
+
+        self.batch_count_lbl = QLabel("0 selected")
+        self.batch_count_lbl.setObjectName("batchCountBadge")
+
+        self.batch_select_all_btn = QPushButton("Select All")
+        self.batch_select_all_btn.setObjectName("batchBtn")
+        self.batch_select_all_btn.clicked.connect(self.select_all_visible)
+
+        self.batch_clear_btn = QPushButton("Clear")
+        self.batch_clear_btn.setObjectName("batchBtn")
+        self.batch_clear_btn.clicked.connect(self.clear_selection)
+
+        self.batch_watched_btn = QPushButton("Mark Watched")
+        self.batch_watched_btn.setObjectName("batchBtn")
+        self.batch_watched_btn.clicked.connect(lambda: self._on_batch_set_watched(True))
+
+        self.batch_unwatched_btn = QPushButton("Mark Unwatched")
+        self.batch_unwatched_btn.setObjectName("batchBtn")
+        self.batch_unwatched_btn.clicked.connect(lambda: self._on_batch_set_watched(False))
+
+        self.batch_reset_btn = QPushButton("Reset Progress")
+        self.batch_reset_btn.setObjectName("batchBtn")
+        self.batch_reset_btn.clicked.connect(self._on_batch_reset_progress)
+
+        self.batch_queue_btn = QPushButton("Add to Queue")
+        self.batch_queue_btn.setObjectName("batchBtn")
+        self.batch_queue_btn.clicked.connect(self._on_batch_add_to_queue)
+
+        self.batch_delete_btn = QPushButton("Delete")
+        self.batch_delete_btn.setObjectName("batchDangerBtn")
+        self.batch_delete_btn.clicked.connect(self._on_batch_delete)
+
+        b_layout.addWidget(self.batch_count_lbl)
+        b_layout.addWidget(self.batch_select_all_btn)
+        b_layout.addWidget(self.batch_clear_btn)
+        b_layout.addStretch(1)
+        b_layout.addWidget(self.batch_watched_btn)
+        b_layout.addWidget(self.batch_unwatched_btn)
+        b_layout.addWidget(self.batch_reset_btn)
+        b_layout.addWidget(self.batch_queue_btn)
+        b_layout.addWidget(self.batch_delete_btn)
+        root.addWidget(self.batch_bar)
 
         # --- Scroll Area ---
         self.scroll = QScrollArea()
@@ -179,6 +299,7 @@ class FolderDetailView(QWidget):
         root.addWidget(self.scroll, 1)
 
     def open_folder(self, folder_id: int) -> None:
+        self.clear_selection()
         self._folder_id = folder_id
         self.search_input.blockSignals(True)
         self.search_input.clear()
@@ -262,6 +383,7 @@ class FolderDetailView(QWidget):
             sort_desc=self._sort_desc,
         )
         self._current_videos = videos
+        self._selection.prune([v.id for v in videos])
 
         # Update top Resume/Play button
         if folder.last_played_video_id is not None:
@@ -274,6 +396,8 @@ class FolderDetailView(QWidget):
             self.resume_folder_btn.setEnabled(False)
 
         if not videos:
+            self._video_cards_by_id = {}
+            self._sync_selection_ui()
             self.videos_host.clear()
             self.empty_lbl.setText(
                 f'No videos match "{search}".' if search else "No videos in this folder."
@@ -285,6 +409,7 @@ class FolderDetailView(QWidget):
         is_list = self._view_mode == "list"
         queued_ids = self._db.get_watch_later_video_ids()
         cards: list[QWidget] = []
+        cards_by_id: dict[int, VideoCard] = {}
         for video in videos:
             is_lp = folder.last_played_video_id == video.id
             card = VideoCard(
@@ -292,6 +417,8 @@ class FolderDetailView(QWidget):
                 is_list_mode=is_list,
                 is_last_played=is_lp,
                 in_queue=(video.id in queued_ids),
+                selected=self._selection.is_selected(video.id),
+                selection_mode=self._selection.selection_mode,
             )
             card.play_requested.connect(self._on_play_video)
             card.toggle_watched_requested.connect(lambda v, w: self._db.set_video_watched(v.id, w))
@@ -299,14 +426,88 @@ class FolderDetailView(QWidget):
             card.rename_requested.connect(self.rename_video_requested.emit)
             card.delete_requested.connect(self.delete_video_requested.emit)
             card.explorer_requested.connect(lambda v: self.explorer_requested.emit(v.path))
+            card.selection_clicked.connect(self._on_video_selection_clicked)
+            card.batch_context_menu_requested.connect(self._on_video_batch_context_menu)
             cards.append(card)
+            cards_by_id[video.id] = card
+        self._video_cards_by_id = cards_by_id
         self.videos_host.set_cards(cards, is_list_mode=is_list)
+        self._sync_selection_ui()
 
     def _on_toggle_watch_later(self, video: VideoRecord, add: bool) -> None:
         if add:
             self._db.add_to_watch_later(video.id)
         else:
             self._db.remove_from_watch_later(video.id)
+
+    def _on_video_selection_clicked(self, video: VideoRecord, modifiers: object) -> None:
+        visible_ids = [v.id for v in self._current_videos]
+        if self._selection.handle_click(video.id, visible_ids, modifiers):  # type: ignore[arg-type]
+            self._sync_selection_ui()
+
+    def _sync_selection_ui(self) -> None:
+        for vid, card in self._video_cards_by_id.items():
+            card.set_selection_state(
+                selected=self._selection.is_selected(vid),
+                selection_mode=self._selection.selection_mode,
+            )
+        count = self._selection.count
+        self.batch_bar.setVisible(count > 0)
+        if count > 0:
+            self.batch_count_lbl.setText(f"{count} selected")
+
+    def _on_batch_set_watched(self, watched: bool) -> None:
+        selected = self.get_selected_videos()
+        if not selected:
+            return
+        self._db.set_videos_watched_batch([v.id for v in selected], watched)
+
+    def _on_batch_reset_progress(self) -> None:
+        selected = self.get_selected_videos()
+        if not selected:
+            return
+        self._db.reset_videos_progress_batch([v.id for v in selected])
+
+    def _on_batch_add_to_queue(self) -> None:
+        selected = self.get_selected_videos()
+        if not selected:
+            return
+        self._db.add_videos_to_watch_later_batch([v.id for v in selected])
+
+    def _on_batch_delete(self) -> None:
+        selected = self.get_selected_videos()
+        if not selected:
+            return
+        self.delete_videos_batch_requested.emit(selected)
+
+    def _on_video_batch_context_menu(self, _video: VideoRecord, global_pos: object) -> None:
+        selected = self.get_selected_videos()
+        if not selected:
+            return
+        count = len(selected)
+        noun = "Video" if count == 1 else "Videos"
+
+        menu = QMenu(self)
+        act_w = menu.addAction(f"Mark {count} {noun} as Watched")
+        act_w.triggered.connect(lambda: self._on_batch_set_watched(True))
+        act_uw = menu.addAction(f"Mark {count} {noun} as Unwatched")
+        act_uw.triggered.connect(lambda: self._on_batch_set_watched(False))
+        act_rst = menu.addAction(f"Reset Progress ({count} {noun})")
+        act_rst.triggered.connect(self._on_batch_reset_progress)
+
+        menu.addSeparator()
+        act_q = menu.addAction(f"Add {count} {noun} to Queue")
+        act_q.triggered.connect(self._on_batch_add_to_queue)
+
+        menu.addSeparator()
+        act_del = menu.addAction(f"Delete {count} {noun} to Recycle Bin…")
+        act_del.triggered.connect(self._on_batch_delete)
+
+        menu.addSeparator()
+        act_clr = menu.addAction("Clear Selection")
+        act_clr.triggered.connect(self.clear_selection)
+
+        menu.exec(global_pos)  # type: ignore[arg-type]
 
     def _on_play_video(self, video: VideoRecord, resume: bool) -> None:
         self.play_video_requested.emit(video, resume, list(self._current_videos))

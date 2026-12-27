@@ -108,6 +108,66 @@ QFrame#mediaCard[hiddenItem="true"] {{
     border: 1px dashed #3A414E;
 }}
 
+QFrame#mediaCard[selected="true"] {{
+    background-color: #172A40;
+    border: 2px solid {ACCENT_BLUE_HOVER};
+    border-radius: 8px;
+}}
+
+QFrame#mediaCard[selected="true"]:hover {{
+    background-color: #1E3550;
+    border: 2px solid #42A5F5;
+}}
+
+/* Docked Batch Action Bar */
+QFrame#batchActionBar {{
+    background-color: #182330;
+    border-bottom: 1px solid #2D4561;
+}}
+
+QFrame#batchActionBar QLabel {{
+    background-color: transparent;
+}}
+
+QLabel#batchCountBadge {{
+    background-color: {ACCENT_BLUE};
+    color: #FFFFFF;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}}
+
+QPushButton#batchBtn {{
+    background-color: #1F2D3D;
+    color: {TEXT_PRIMARY};
+    border: 1px solid #35506E;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton#batchBtn:hover {{
+    background-color: #293D52;
+    border-color: {ACCENT_BLUE_LIGHT};
+}}
+
+QPushButton#batchDangerBtn {{
+    background-color: rgba(229, 72, 77, 0.20);
+    color: #FF8A8D;
+    border: 1px solid rgba(229, 72, 77, 0.60);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton#batchDangerBtn:hover {{
+    background-color: rgba(229, 72, 77, 0.36);
+    color: #FFFFFF;
+}}
+
 /* Floating Player Overlay Bars */
 QFrame#overlayBar {{
     background-color: rgba(18, 20, 24, 218);
@@ -399,7 +459,7 @@ QPushButton#headerBtn {{
     color: {TEXT_PRIMARY};
     border: 1px solid {BORDER_COLOR};
     border-radius: 6px;
-    padding: 5px 8px;
+    padding: 5px 6px;
     font-size: 12px;
     font-weight: 500;
 }}

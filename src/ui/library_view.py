@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -28,6 +29,7 @@ from src.config import (
 from src.database.db import LibraryDatabase
 from src.library.models import FolderRecord, VideoRecord
 from src.ui.library_cards import ContinueWatchingCard, FolderCard
+from src.ui.selection import SelectionState
 
 FOLDER_SORT_OPTIONS = [
     ("Name", "name"),
@@ -120,6 +122,7 @@ class LibraryView(QWidget):
     folder_resume_requested = Signal(int)  # folder_id
     video_play_requested = Signal(object, bool)  # VideoRecord, resume
     explorer_requested = Signal(str)  # path
+    delete_folders_batch_requested = Signal(list)  # list[FolderRecord]
 
     def __init__(self, db: LibraryDatabase, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -132,6 +135,9 @@ class LibraryView(QWidget):
         self._show_hidden = self._db.get_setting("show_hidden", "0") == "1"
         self._is_scanning = False
         self._scan_remaining = 0
+        self._visible_folders: list[FolderRecord] = []
+        self._folder_cards_by_id: dict[int, FolderCard] = {}
+        self._selection = SelectionState()
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
@@ -139,6 +145,63 @@ class LibraryView(QWidget):
         self._refresh_timer.timeout.connect(self.refresh)
 
         self._build_ui()
+        self._setup_selection_shortcuts()
+
+    def _setup_selection_shortcuts(self) -> None:
+        self._select_all_sc = QShortcut(QKeySequence("Ctrl+A"), self)
+        self._select_all_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._select_all_sc.activated.connect(self._on_ctrl_a)
+
+        self._clear_sel_sc = QShortcut(QKeySequence("Escape"), self)
+        self._clear_sel_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._clear_sel_sc.activated.connect(self.clear_selection)
+
+    def _on_ctrl_a(self) -> None:
+        # Preserve native Ctrl+A text selection inside search_input.
+        if self.search_input.hasFocus():
+            self.search_input.selectAll()
+            return
+        self.select_all_visible()
+
+    @property
+    def selected_folder_ids(self) -> set[int]:
+        return set(self._selection.selected_ids)
+
+    @property
+    def is_selection_mode(self) -> bool:
+        return self._selection.selection_mode
+
+    def get_selected_folders(self) -> list[FolderRecord]:
+        by_id = {f.id: f for f in self._visible_folders}
+        return [
+            by_id[fid]
+            for fid in self._selection.ordered_selected_ids([f.id for f in self._visible_folders])
+            if fid in by_id
+        ]
+
+    def set_selection_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self._selection.selection_mode = enabled
+        if not enabled and not self._selection.has_selection:
+            self._selection.anchor_id = None
+        self.select_btn.blockSignals(True)
+        self.select_btn.setChecked(enabled)
+        self.select_btn.blockSignals(False)
+        self._sync_selection_ui()
+
+    def select_all_visible(self) -> None:
+        visible_ids = [f.id for f in self._visible_folders]
+        if not visible_ids:
+            return
+        self._selection.select_all(visible_ids)
+        self._sync_selection_ui()
+
+    def clear_selection(self) -> None:
+        self._selection.clear()
+        self.select_btn.blockSignals(True)
+        self.select_btn.setChecked(False)
+        self.select_btn.blockSignals(False)
+        self._sync_selection_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -181,12 +244,12 @@ class LibraryView(QWidget):
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search folders or videos…")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setMinimumWidth(85)
+        self.search_input.setMinimumWidth(68)
         self.search_input.setMaximumWidth(280)
         self.search_input.textChanged.connect(lambda _: self.schedule_refresh())
 
         self.sort_combo = QComboBox()
-        self.sort_combo.setStyleSheet("QComboBox { min-width: 72px; padding: 4px 6px; }")
+        self.sort_combo.setStyleSheet("QComboBox { min-width: 68px; padding: 4px 5px; }")
         for label, key in FOLDER_SORT_OPTIONS:
             self.sort_combo.addItem(label, key)
         idx = next((i for i, (_, k) in enumerate(FOLDER_SORT_OPTIONS) if k == self._sort_field), 0)
@@ -219,6 +282,12 @@ class LibraryView(QWidget):
         self.hidden_btn.setChecked(self._show_hidden)
         self.hidden_btn.setToolTip("Show hidden / excluded folders")
         self.hidden_btn.clicked.connect(self._toggle_show_hidden)
+
+        self.select_btn = QPushButton("Select")
+        self.select_btn.setObjectName("headerBtn")
+        self.select_btn.setCheckable(True)
+        self.select_btn.setToolTip("Toggle multi-selection mode (Esc to exit, Ctrl+A to select all)")
+        self.select_btn.clicked.connect(self.set_selection_mode)
 
         self.refresh_btn = QPushButton("↻")
         self.refresh_btn.setObjectName("headerBtn")
@@ -270,6 +339,7 @@ class LibraryView(QWidget):
         h_layout.addWidget(self.sort_dir_btn)
         h_layout.addWidget(self.grid_btn)
         h_layout.addWidget(self.list_btn)
+        h_layout.addWidget(self.select_btn)
         h_layout.addWidget(self.hidden_btn)
         h_layout.addWidget(self.refresh_btn)
         h_layout.addWidget(self.queue_btn)
@@ -280,6 +350,61 @@ class LibraryView(QWidget):
         h_layout.addWidget(self.return_btn)
         h_layout.addWidget(add_btn)
         root.addWidget(header)
+
+        # --- Docked Batch Action Bar (visible when >= 1 folder is selected) ---
+        self.batch_bar = QFrame()
+        self.batch_bar.setObjectName("batchActionBar")
+        self.batch_bar.setVisible(False)
+        b_layout = QHBoxLayout(self.batch_bar)
+        b_layout.setContentsMargins(14, 8, 14, 8)
+        b_layout.setSpacing(8)
+
+        self.batch_count_lbl = QLabel("0 selected")
+        self.batch_count_lbl.setObjectName("batchCountBadge")
+
+        self.batch_select_all_btn = QPushButton("Select All")
+        self.batch_select_all_btn.setObjectName("batchBtn")
+        self.batch_select_all_btn.clicked.connect(self.select_all_visible)
+
+        self.batch_clear_btn = QPushButton("Clear")
+        self.batch_clear_btn.setObjectName("batchBtn")
+        self.batch_clear_btn.clicked.connect(self.clear_selection)
+
+        self.batch_pin_btn = QPushButton("Pin Selected")
+        self.batch_pin_btn.setObjectName("batchBtn")
+        self.batch_pin_btn.clicked.connect(self._on_batch_pin_toggle)
+
+        self.batch_hide_btn = QPushButton("Hide Selected")
+        self.batch_hide_btn.setObjectName("batchBtn")
+        self.batch_hide_btn.clicked.connect(self._on_batch_hide_toggle)
+
+        self.batch_watched_btn = QPushButton("Mark Watched")
+        self.batch_watched_btn.setObjectName("batchBtn")
+        self.batch_watched_btn.clicked.connect(lambda: self._on_batch_set_watched(True))
+
+        self.batch_unwatched_btn = QPushButton("Mark Unwatched")
+        self.batch_unwatched_btn.setObjectName("batchBtn")
+        self.batch_unwatched_btn.clicked.connect(lambda: self._on_batch_set_watched(False))
+
+        self.batch_reset_btn = QPushButton("Reset Progress")
+        self.batch_reset_btn.setObjectName("batchBtn")
+        self.batch_reset_btn.clicked.connect(self._on_batch_reset_progress)
+
+        self.batch_delete_btn = QPushButton("Delete")
+        self.batch_delete_btn.setObjectName("batchDangerBtn")
+        self.batch_delete_btn.clicked.connect(self._on_batch_delete)
+
+        b_layout.addWidget(self.batch_count_lbl)
+        b_layout.addWidget(self.batch_select_all_btn)
+        b_layout.addWidget(self.batch_clear_btn)
+        b_layout.addStretch(1)
+        b_layout.addWidget(self.batch_pin_btn)
+        b_layout.addWidget(self.batch_hide_btn)
+        b_layout.addWidget(self.batch_watched_btn)
+        b_layout.addWidget(self.batch_unwatched_btn)
+        b_layout.addWidget(self.batch_reset_btn)
+        b_layout.addWidget(self.batch_delete_btn)
+        root.addWidget(self.batch_bar)
 
         # --- Scrollable Content ---
         self.scroll = QScrollArea()
@@ -500,6 +625,10 @@ class LibraryView(QWidget):
         self._populate_continue_watching(cw_videos)
 
         if not has_roots:
+            self._visible_folders = []
+            self._folder_cards_by_id = {}
+            self._selection.prune([])
+            self._sync_selection_ui()
             self.folders_host.clear()
             return
 
@@ -509,10 +638,14 @@ class LibraryView(QWidget):
             sort_field=self._sort_field,
             sort_desc=self._sort_desc,
         )
+        self._visible_folders = folders
+        self._selection.prune([f.id for f in folders])
         most_recent_id = self._db.get_most_recent_folder_id(include_hidden=self._show_hidden)
         self.folders_count_lbl.setText(f"({len(folders)})")
 
         if not folders:
+            self._folder_cards_by_id = {}
+            self._sync_selection_ui()
             self.folders_host.clear()
             if self._is_scanning:
                 self.no_match_lbl.setText("Scanning folders for videos…")
@@ -526,11 +659,14 @@ class LibraryView(QWidget):
         self.no_match_lbl.setVisible(False)
         is_list = self._view_mode == "list"
         cards: list[QWidget] = []
+        cards_by_id: dict[int, FolderCard] = {}
         for folder in folders:
             card = FolderCard(
                 folder=folder,
                 is_list_mode=is_list,
                 is_most_recent_folder=(folder.id == most_recent_id),
+                selected=self._selection.is_selected(folder.id),
+                selection_mode=self._selection.selection_mode,
             )
             card.open_requested.connect(lambda f: self.folder_opened.emit(f.id))
             card.resume_requested.connect(lambda f: self.folder_resume_requested.emit(f.id))
@@ -538,8 +674,13 @@ class LibraryView(QWidget):
             card.toggle_pinned_requested.connect(self._on_toggle_folder_pinned)
             card.mark_all_watched_requested.connect(self._on_mark_all_watched)
             card.explorer_requested.connect(lambda f: self.explorer_requested.emit(f.path))
+            card.selection_clicked.connect(self._on_folder_selection_clicked)
+            card.batch_context_menu_requested.connect(self._on_folder_batch_context_menu)
             cards.append(card)
+            cards_by_id[folder.id] = card
+        self._folder_cards_by_id = cards_by_id
         self.folders_host.set_cards(cards, is_list_mode=is_list)
+        self._sync_selection_ui()
 
     def _populate_continue_watching(self, videos: list[VideoRecord]) -> None:
         while self.cw_row.count():
@@ -567,3 +708,92 @@ class LibraryView(QWidget):
 
     def _on_mark_all_watched(self, folder: FolderRecord, watched: bool) -> None:
         self._db.set_folder_all_watched(folder.id, watched)
+
+    def _on_folder_selection_clicked(self, folder: FolderRecord, modifiers: object) -> None:
+        visible_ids = [f.id for f in self._visible_folders]
+        if self._selection.handle_click(folder.id, visible_ids, modifiers):  # type: ignore[arg-type]
+            self._sync_selection_ui()
+
+    def _sync_selection_ui(self) -> None:
+        for fid, card in self._folder_cards_by_id.items():
+            card.set_selection_state(
+                selected=self._selection.is_selected(fid),
+                selection_mode=self._selection.selection_mode,
+            )
+        selected = self.get_selected_folders()
+        count = len(selected)
+        self.batch_bar.setVisible(count > 0)
+        if count > 0:
+            self.batch_count_lbl.setText(f"{count} selected")
+            any_unpinned = any(not f.is_pinned for f in selected)
+            any_visible = any(not f.is_hidden for f in selected)
+            self.batch_pin_btn.setText("Pin Selected" if any_unpinned else "Unpin Selected")
+            self.batch_hide_btn.setText("Hide Selected" if any_visible else "Unhide Selected")
+
+    def _on_batch_pin_toggle(self) -> None:
+        selected = self.get_selected_folders()
+        if not selected:
+            return
+        target_pinned = any(not f.is_pinned for f in selected)
+        self._db.set_folders_pinned_batch([f.id for f in selected], target_pinned)
+
+    def _on_batch_hide_toggle(self) -> None:
+        selected = self.get_selected_folders()
+        if not selected:
+            return
+        target_hidden = any(not f.is_hidden for f in selected)
+        self._db.set_folders_hidden_batch([f.id for f in selected], target_hidden)
+
+    def _on_batch_set_watched(self, watched: bool) -> None:
+        selected = self.get_selected_folders()
+        if not selected:
+            return
+        self._db.set_folders_all_watched_batch([f.id for f in selected], watched)
+
+    def _on_batch_reset_progress(self) -> None:
+        selected = self.get_selected_folders()
+        if not selected:
+            return
+        self._db.reset_folders_progress_batch([f.id for f in selected])
+
+    def _on_batch_delete(self) -> None:
+        selected = self.get_selected_folders()
+        if not selected:
+            return
+        self.delete_folders_batch_requested.emit(selected)
+
+    def _on_folder_batch_context_menu(self, _folder: FolderRecord, global_pos: object) -> None:
+        selected = self.get_selected_folders()
+        if not selected:
+            return
+        count = len(selected)
+        noun = "Folder" if count == 1 else "Folders"
+        any_unpinned = any(not f.is_pinned for f in selected)
+        any_visible = any(not f.is_hidden for f in selected)
+
+        menu = QMenu(self)
+        pin_verb = "Pin" if any_unpinned else "Unpin"
+        act_pin = menu.addAction(f"{pin_verb} {count} {noun}")
+        act_pin.triggered.connect(self._on_batch_pin_toggle)
+
+        hide_verb = "Hide" if any_visible else "Unhide"
+        act_hide = menu.addAction(f"{hide_verb} {count} {noun}")
+        act_hide.triggered.connect(self._on_batch_hide_toggle)
+
+        menu.addSeparator()
+        act_w = menu.addAction(f"Mark {count} {noun} as Watched")
+        act_w.triggered.connect(lambda: self._on_batch_set_watched(True))
+        act_uw = menu.addAction(f"Mark {count} {noun} as Unwatched")
+        act_uw.triggered.connect(lambda: self._on_batch_set_watched(False))
+        act_rst = menu.addAction(f"Reset Progress ({count} {noun})")
+        act_rst.triggered.connect(self._on_batch_reset_progress)
+
+        menu.addSeparator()
+        act_del = menu.addAction(f"Delete {count} {noun} to Recycle Bin…")
+        act_del.triggered.connect(self._on_batch_delete)
+
+        menu.addSeparator()
+        act_clr = menu.addAction("Clear Selection")
+        act_clr.triggered.connect(self.clear_selection)
+
+        menu.exec(global_pos)  # type: ignore[arg-type]

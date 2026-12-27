@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import subprocess
 import sys
 from ctypes import wintypes
@@ -23,6 +24,26 @@ SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
 SW_RESTORE = 9
+
+# Win32 SHFileOperationW constants for moving files/folders to the Recycle Bin
+FO_DELETE = 0x0003
+FOF_SILENT = 0x0004
+FOF_NOCONFIRMATION = 0x0010
+FOF_ALLOWUNDO = 0x0040
+FOF_NOERRORUI = 0x0400
+
+
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("wFunc", wintypes.UINT),
+        ("pFrom", wintypes.LPCWSTR),
+        ("pTo", wintypes.LPCWSTR),
+        ("fFlags", wintypes.WORD),
+        ("fAnyOperationsAborted", wintypes.BOOL),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", wintypes.LPCWSTR),
+    ]
 
 log = logging.getLogger(__name__)
 
@@ -185,6 +206,57 @@ def subprocess_no_window_kwargs() -> dict[str, object]:
         "creationflags": subprocess.CREATE_NO_WINDOW,
         "startupinfo": startupinfo,
     }
+
+
+def move_to_recycle_bin(
+    paths: list[str | Path],
+    hwnd: int = 0,
+) -> tuple[bool, int, bool]:
+    """Move files or folders to the Windows Recycle Bin via SHFileOperationW.
+
+    Returns (succeeded, win32_result_code, aborted). Missing paths are skipped.
+    Uses only ctypes/shell32 with zero external dependencies.
+    """
+    if sys.platform != "win32":
+        return False, -1, False
+
+    targets: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        p = Path(raw)
+        if not p.exists():
+            continue
+        norm = os.path.normpath(str(p.resolve()))
+        key = os.path.normcase(norm)
+        if key not in seen:
+            seen.add(key)
+            targets.append(norm)
+
+    if not targets:
+        return True, 0, False
+
+    # pFrom must be double-null-terminated.
+    p_from = "\0".join(targets) + "\0\0"
+    op = _SHFILEOPSTRUCTW()
+    op.hwnd = wintypes.HWND(int(hwnd)) if hwnd else None
+    op.wFunc = FO_DELETE
+    op.pFrom = p_from
+    op.pTo = None
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    op.fAnyOperationsAborted = False
+    op.hNameMappings = None
+    op.lpszProgressTitle = None
+
+    try:
+        shell32 = ctypes.windll.shell32
+        shell32.SHFileOperationW.argtypes = [ctypes.POINTER(_SHFILEOPSTRUCTW)]
+        shell32.SHFileOperationW.restype = ctypes.c_int
+        result = int(shell32.SHFileOperationW(ctypes.byref(op)))
+        aborted = bool(op.fAnyOperationsAborted)
+        return (result == 0 and not aborted), result, aborted
+    except Exception as exc:
+        log.error("SHFileOperationW failed for %d paths: %s", len(targets), exc)
+        return False, -1, False
 
 
 def open_in_explorer(path: str | Path) -> None:

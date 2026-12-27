@@ -50,6 +50,21 @@ def _is_under_root(candidate: str, root: str) -> bool:
         return False
 
 
+def _chunked(items: list[int], size: int = 500) -> list[list[int]]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+def _dedupe_ids(ids: list[int]) -> list[int]:
+    seen: set[int] = set()
+    out: list[int] = []
+    for raw in ids:
+        vid = int(raw)
+        if vid not in seen:
+            seen.add(vid)
+            out.append(vid)
+    return out
+
+
 class LibraryDatabase(QObject):
     """Main-thread SQLite repository with signal/slot write routing."""
 
@@ -801,6 +816,292 @@ class LibraryDatabase(QObject):
                 (1 if pinned else 0, folder_id),
             )
         self.library_changed.emit()
+
+    # ------------------------------------------------------------------
+    # Atomic Batch Mutations (Single Transaction, Single UI Refresh)
+    # ------------------------------------------------------------------
+    @Slot(list, bool)
+    def set_videos_watched_batch(self, video_ids: list[int], watched: bool) -> int:
+        ids = _dedupe_ids(video_ids)
+        if not ids:
+            return 0
+        updated = 0
+        with self._conn:
+            for chunk in _chunked(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                if watched:
+                    cur = self._conn.execute(
+                        f"""
+                        UPDATE videos
+                        SET is_watched = 1,
+                            last_position_ms = CASE WHEN duration_ms > 0 THEN duration_ms ELSE last_position_ms END
+                        WHERE id IN ({placeholders})
+                        """,
+                        chunk,
+                    )
+                else:
+                    cur = self._conn.execute(
+                        f"""
+                        UPDATE videos
+                        SET is_watched = 0, last_position_ms = 0
+                        WHERE id IN ({placeholders})
+                        """,
+                        chunk,
+                    )
+                updated += max(0, cur.rowcount)
+        if updated > 0:
+            self.library_changed.emit()
+        return updated
+
+    @Slot(list)
+    def reset_videos_progress_batch(self, video_ids: list[int]) -> int:
+        ids = _dedupe_ids(video_ids)
+        if not ids:
+            return 0
+        affected_folders: set[int] = set()
+        updated = 0
+        with self._conn:
+            for chunk in _chunked(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT DISTINCT folder_id FROM videos WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                affected_folders.update(int(r["folder_id"]) for r in rows)
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE videos
+                    SET last_position_ms = 0, is_watched = 0, last_played_at = NULL
+                    WHERE id IN ({placeholders})
+                    """,
+                    chunk,
+                )
+                updated += max(0, cur.rowcount)
+            for fid in affected_folders:
+                self._sync_folder_last_played_from_videos(fid)
+        if updated > 0:
+            self.library_changed.emit()
+        return updated
+
+    def _sync_folder_last_played_from_videos(self, folder_id: int) -> None:
+        fallback = self._conn.execute(
+            """
+            SELECT id, last_played_at
+            FROM videos
+            WHERE folder_id = ? AND last_played_at IS NOT NULL
+            ORDER BY last_played_at DESC, id DESC
+            LIMIT 1
+            """,
+            (folder_id,),
+        ).fetchone()
+        if fallback:
+            self._conn.execute(
+                "UPDATE folders SET last_played_video_id = ?, last_played_at = ? WHERE id = ?",
+                (int(fallback["id"]), int(fallback["last_played_at"]), folder_id),
+            )
+        else:
+            self._conn.execute(
+                "UPDATE folders SET last_played_video_id = NULL, last_played_at = NULL WHERE id = ?",
+                (folder_id,),
+            )
+
+    @Slot(list)
+    def add_videos_to_watch_later_batch(self, video_ids: list[int]) -> int:
+        ids = _dedupe_ids(video_ids)
+        if not ids:
+            return 0
+        now = int(time.time())
+        added = 0
+        with self._conn:
+            existing_valid: set[int] = set()
+            existing_queued: set[int] = set()
+            for chunk in _chunked(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                for r in self._conn.execute(
+                    f"SELECT id FROM videos WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    existing_valid.add(int(r["id"]))
+                for r in self._conn.execute(
+                    f"SELECT video_id FROM watch_later WHERE video_id IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    existing_queued.add(int(r["video_id"]))
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(position), -1) AS max_pos FROM watch_later"
+            ).fetchone()
+            next_pos = int(row["max_pos"]) + 1 if row else 0
+            for vid in ids:
+                if vid in existing_valid and vid not in existing_queued:
+                    self._conn.execute(
+                        "INSERT INTO watch_later (video_id, position, added_at) VALUES (?, ?, ?)",
+                        (vid, next_pos, now),
+                    )
+                    next_pos += 1
+                    added += 1
+        if added > 0:
+            self.queue_changed.emit()
+        return added
+
+    @Slot(list)
+    def delete_videos_batch(self, video_ids: list[int]) -> int:
+        ids = _dedupe_ids(video_ids)
+        if not ids:
+            return 0
+        queue_before = self.get_watch_later_count()
+        affected_folders: set[int] = set()
+        deleted = 0
+        with self._conn:
+            for chunk in _chunked(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT DISTINCT folder_id FROM videos WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                affected_folders.update(int(r["folder_id"]) for r in rows)
+                cur = self._conn.execute(
+                    f"DELETE FROM videos WHERE id IN ({placeholders})",
+                    chunk,
+                )
+                deleted += max(0, cur.rowcount)
+            for fid in affected_folders:
+                remaining = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM videos WHERE folder_id = ?",
+                    (fid,),
+                ).fetchone()
+                if remaining and int(remaining["cnt"]) == 0:
+                    self._conn.execute("DELETE FROM folders WHERE id = ?", (fid,))
+                else:
+                    self._repair_folder_last_played(fid)
+            self._compact_watch_later_positions()
+        queue_after = self.get_watch_later_count()
+        if deleted > 0:
+            self.library_changed.emit()
+        if queue_after != queue_before:
+            self.queue_changed.emit()
+        return deleted
+
+    @Slot(list, bool)
+    def set_folders_pinned_batch(self, folder_ids: list[int], pinned: bool) -> int:
+        ids = _dedupe_ids(folder_ids)
+        if not ids:
+            return 0
+        updated = 0
+        with self._conn:
+            for chunk in _chunked(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"UPDATE folders SET is_pinned = ? WHERE id IN ({placeholders})",
+                    [1 if pinned else 0, *chunk],
+                )
+                updated += max(0, cur.rowcount)
+        if updated > 0:
+            self.library_changed.emit()
+        return updated
+
+    @Slot(list, bool)
+    def set_folders_hidden_batch(self, folder_ids: list[int], hidden: bool) -> int:
+        ids = _dedupe_ids(folder_ids)
+        if not ids:
+            return 0
+        updated = 0
+        with self._conn:
+            for chunk in _chunked(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"UPDATE folders SET is_hidden = ? WHERE id IN ({placeholders})",
+                    [1 if hidden else 0, *chunk],
+                )
+                updated += max(0, cur.rowcount)
+        if updated > 0:
+            self.library_changed.emit()
+        return updated
+
+    @Slot(list, bool)
+    def set_folders_all_watched_batch(self, folder_ids: list[int], watched: bool) -> int:
+        ids = _dedupe_ids(folder_ids)
+        if not ids:
+            return 0
+        updated = 0
+        with self._conn:
+            for chunk in _chunked(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                if watched:
+                    cur = self._conn.execute(
+                        f"""
+                        UPDATE videos
+                        SET is_watched = 1,
+                            last_position_ms = CASE WHEN duration_ms > 0 THEN duration_ms ELSE last_position_ms END
+                        WHERE folder_id IN ({placeholders})
+                        """,
+                        chunk,
+                    )
+                else:
+                    cur = self._conn.execute(
+                        f"""
+                        UPDATE videos
+                        SET is_watched = 0, last_position_ms = 0
+                        WHERE folder_id IN ({placeholders})
+                        """,
+                        chunk,
+                    )
+                updated += max(0, cur.rowcount)
+        if updated > 0:
+            self.library_changed.emit()
+        return updated
+
+    @Slot(list)
+    def reset_folders_progress_batch(self, folder_ids: list[int]) -> int:
+        ids = _dedupe_ids(folder_ids)
+        if not ids:
+            return 0
+        updated = 0
+        with self._conn:
+            for chunk in _chunked(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE videos
+                    SET last_position_ms = 0, is_watched = 0, last_played_at = NULL
+                    WHERE folder_id IN ({placeholders})
+                    """,
+                    chunk,
+                )
+                updated += max(0, cur.rowcount)
+                self._conn.execute(
+                    f"""
+                    UPDATE folders
+                    SET last_played_video_id = NULL, last_played_at = NULL
+                    WHERE id IN ({placeholders})
+                    """,
+                    chunk,
+                )
+        if updated > 0:
+            self.library_changed.emit()
+        return updated
+
+    @Slot(list)
+    def delete_folders_batch(self, folder_ids: list[int]) -> int:
+        ids = _dedupe_ids(folder_ids)
+        if not ids:
+            return 0
+        queue_before = self.get_watch_later_count()
+        deleted = 0
+        with self._conn:
+            for chunk in _chunked(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"DELETE FROM folders WHERE id IN ({placeholders})",
+                    chunk,
+                )
+                deleted += max(0, cur.rowcount)
+            self._compact_watch_later_positions()
+        queue_after = self.get_watch_later_count()
+        if deleted > 0:
+            self.library_changed.emit()
+        if queue_after != queue_before:
+            self.queue_changed.emit()
+        return deleted
 
     # ------------------------------------------------------------------
     # Watch Later / Up Next Queue
