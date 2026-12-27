@@ -11,13 +11,18 @@ from ctypes import wintypes
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
+    QComboBox,
     QFileDialog,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QStackedWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -26,6 +31,9 @@ from send2trash import send2trash
 from src.config import APP_NAME, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, get_app_icon_path
 from src.database.db import LibraryDatabase
 from src.library.models import (
+    DEFAULT_SKIP_INTRO_SECONDS,
+    REMEMBER_FOLDER_PREFS_SETTING_KEY,
+    SKIP_INTRO_SECONDS_SETTING_KEY,
     FolderRecord,
     VideoRecord,
     format_display_filename,
@@ -40,8 +48,10 @@ from src.player.adjustments import (
     AudioEqualizer,
     VideoAdjustments,
     load_audio_equalizer,
+    load_audio_normalize,
     load_video_adjustments,
     save_audio_equalizer,
+    save_audio_normalize,
     save_video_adjustments,
 )
 from src.player.mpv_widget import DELAY_STEP_MS, LOOP_FOLDER, LOOP_OFF, LOOP_SINGLE, SPEED_STEP
@@ -121,6 +131,21 @@ _MINI_PIP_MARGIN = 16
 _MINI_PIP_CLAMP_MARGIN = 8
 _NORMAL_MIN_W = 940
 _NORMAL_MIN_H = 560
+SPACE_HOLD_THRESHOLD_MS = 250
+SPACE_HOLD_SPEED = 2.0
+
+
+def _is_text_input_widget(widget: QWidget | None) -> bool:
+    """Return True if focus currently sits inside a text-entry or spin/combo control."""
+    cur = widget
+    while cur is not None:
+        if isinstance(
+            cur,
+            (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox),
+        ):
+            return True
+        cur = cur.parentWidget()
+    return False
 
 
 class _LayeredHost(QWidget):
@@ -184,8 +209,22 @@ class MainWindow(QMainWindow):
         self._last_pip_geometry: QRect | None = None
         self._background_audio_enabled = False
         self._auto_pip_on_minimize = True
+        self._remember_folder_prefs = True
+        self._skip_intro_seconds = DEFAULT_SKIP_INTRO_SECONDS
         self._was_minimized = False
         self._paused_for_minimize = False
+
+        # Hold-Space 2.0x state (player-scoped eventFilter)
+        self._space_pressed = False
+        self._space_hold_active = False
+        self._space_hold_elapsed = False
+        self._space_press_ts: float | None = None
+        self._space_saved_speed: float | None = None
+        self._space_hold_timer = QTimer(self)
+        self._space_hold_timer.setSingleShot(True)
+        self._space_hold_timer.setInterval(SPACE_HOLD_THRESHOLD_MS)
+        self._space_hold_timer.timeout.connect(self._on_space_hold_timeout)
+        self._event_filter_installed = False
         self._global_shortcuts: list[QShortcut] = []
         self._player_shortcuts: list[QShortcut] = []
         self._return_page = self.PAGE_LIBRARY
@@ -259,6 +298,10 @@ class MainWindow(QMainWindow):
 
         self._setup_shortcuts()
         self._set_player_shortcuts_enabled(False)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            self._event_filter_installed = True
         self._on_queue_changed()
         self._update_playlist_nav()
         self._refresh_sleep_timer_ui()
@@ -272,6 +315,21 @@ class MainWindow(QMainWindow):
         autoplay_next = self.db.get_setting("autoplay_next", "1") != "0"
         self._background_audio_enabled = self.db.get_setting(BACKGROUND_AUDIO_SETTING_KEY, "0") != "0"
         self._auto_pip_on_minimize = self.db.get_setting(AUTO_PIP_ON_MINIMIZE_SETTING_KEY, "1") != "0"
+        self._remember_folder_prefs = self.db.get_setting(REMEMBER_FOLDER_PREFS_SETTING_KEY, "1") != "0"
+        try:
+            self._skip_intro_seconds = max(
+                5,
+                min(
+                    600,
+                    int(
+                        self.db.get_setting(
+                            SKIP_INTRO_SECONDS_SETTING_KEY, str(DEFAULT_SKIP_INTRO_SECONDS)
+                        )
+                    ),
+                ),
+            )
+        except ValueError:
+            self._skip_intro_seconds = DEFAULT_SKIP_INTRO_SECONDS
         try:
             saved_vol = float(self.db.get_setting("volume", "100"))
         except ValueError:
@@ -279,6 +337,7 @@ class MainWindow(QMainWindow):
         saved_sub_style = load_subtitle_style(self.db)
         saved_video_adj = load_video_adjustments(self.db)
         saved_eq = load_audio_equalizer(self.db)
+        saved_norm = load_audio_normalize(self.db)
         self.player_view.configure_defaults(
             hwdec_enabled=hwdec_enabled,
             autoplay_next=autoplay_next,
@@ -286,6 +345,8 @@ class MainWindow(QMainWindow):
             subtitle_style=saved_sub_style,
             video_adjustments=saved_video_adj,
             audio_equalizer=saved_eq,
+            audio_normalize=saved_norm,
+            skip_intro_seconds=self._skip_intro_seconds,
         )
 
     def _schedule_volume_save(self, volume: float) -> None:
@@ -329,6 +390,7 @@ class MainWindow(QMainWindow):
         self.db.video_updated.connect(lambda _vid: self._on_library_changed())
         self.db.roots_changed.connect(self._on_library_changed)
         self.db.queue_changed.connect(self._on_queue_changed)
+        self.db.bookmarks_changed.connect(self._on_bookmarks_changed)
 
         self.scanner.scan_started.connect(lambda: self.library_view.set_scan_status(True, 1))
         self.scanner.scan_progress.connect(
@@ -399,6 +461,16 @@ class MainWindow(QMainWindow):
         self.player_view.volume_setting_changed.connect(self._schedule_volume_save)
         self.player_view.video_adjustments_setting_changed.connect(self._schedule_video_adj_save)
         self.player_view.audio_equalizer_setting_changed.connect(self._schedule_eq_save)
+        self.player_view.audio_normalize_setting_changed.connect(
+            lambda enabled: save_audio_normalize(self.db, enabled)
+        )
+        self.player_view.bookmark_add_requested.connect(self._on_bookmark_add_requested)
+        self.player_view.bookmark_delete_requested.connect(self.db.delete_bookmark)
+        self.player_view.bookmarks_clear_requested.connect(self._on_bookmarks_clear_requested)
+        self.player_view.user_audio_lang_changed.connect(self._on_user_audio_lang_changed)
+        self.player_view.user_sub_lang_changed.connect(self._on_user_sub_lang_changed)
+        self.player_view.user_speed_changed.connect(self._on_user_speed_changed)
+        self.player_view.screen_lock_changed.connect(self._on_screen_lock_changed)
         self.player_view.controller.loop_mode_changed.connect(lambda _m: self._update_playlist_nav())
         self.player_view.controller.pause_changed.connect(
             lambda _paused: self._sync_smtc_status(),
@@ -479,7 +551,7 @@ class MainWindow(QMainWindow):
             sc.activated.connect(callback)
             self._global_shortcuts.append(sc)
 
-        def bind_player(key: str, callback) -> None:
+        def bind_player(key: str | Qt.Key, callback) -> None:
             sc = QShortcut(QKeySequence(key), self)
             sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
             sc.activated.connect(lambda fn=callback: self._if_playing(fn))
@@ -488,17 +560,26 @@ class MainWindow(QMainWindow):
         bind_global("Ctrl+O", self.open_file_dialog)
 
         # Playback & window controls (Section 5 VLC Defaults)
-        bind_player("Space", c.toggle_pause)
+        # Note: Space and Tab are handled via player-scoped eventFilter (Hold Space = 2.0x, Tab = Skip Intro)
         bind_player("F", self.toggle_fullscreen)
         bind_player("Escape", self._on_escape)
 
-        # Seeking
+        # Seeking & Chapters
         bind_player("Left", lambda: c.seek_relative(-10))
         bind_player("Right", lambda: c.seek_relative(10))
         bind_player("Shift+Left", lambda: c.seek_relative(-3))
         bind_player("Shift+Right", lambda: c.seek_relative(3))
         bind_player("Ctrl+Left", lambda: c.seek_relative(-60))
         bind_player("Ctrl+Right", lambda: c.seek_relative(60))
+        bind_player(Qt.Key.Key_PageUp, c.prev_chapter)
+        bind_player(Qt.Key.Key_PageDown, c.next_chapter)
+
+        # Bookmarks & Stats HUD
+        bind_player("Ctrl+B", self.player_view.prompt_add_bookmark)
+        sc_stats = QShortcut(QKeySequence("I"), self)
+        sc_stats.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        sc_stats.activated.connect(self._on_toggle_stats_hud)
+        self._player_shortcuts.append(sc_stats)
 
         # Volume & Mute (up to 200% boost)
         bind_player("Up", lambda: c.adjust_volume(5))
@@ -561,6 +642,215 @@ class MainWindow(QMainWindow):
             return
         if self._is_pip:
             self.toggle_pip()
+
+    def _on_toggle_stats_hud(self) -> None:
+        if self.stack.currentIndex() != self.PAGE_PLAYER:
+            return
+        if QApplication.activeModalWidget() is not None:
+            return
+        if _is_text_input_widget(QApplication.focusWidget()):
+            return
+        if self.player_view.is_screen_locked:
+            self.player_view.show_overlays()
+            return
+        self.player_view.toggle_stats_overlay()
+
+    def _on_screen_lock_changed(self, locked: bool) -> None:
+        if locked:
+            self._cancel_space_hold()
+
+    # ------------------------------------------------------------------
+    # Player-Scoped eventFilter (Hold Space for 2.0x + Tab Skip Intro)
+    # ------------------------------------------------------------------
+    def _is_player_key_event_eligible(self, obj) -> bool:
+        if self.stack.currentIndex() != self.PAGE_PLAYER:
+            return False
+        if QApplication.activeModalWidget() is not None:
+            return False
+        if QApplication.activePopupWidget() is not None:
+            return False
+        if _is_text_input_widget(QApplication.focusWidget()):
+            return False
+        if isinstance(obj, QWidget):
+            win = obj.window()
+            if win is not self and win not in self.player_view._all_overlay_windows():
+                return False
+        return True
+
+    def _on_space_hold_timeout(self) -> None:
+        if not self._space_pressed:
+            return
+        self._space_hold_elapsed = True
+        if self.stack.currentIndex() != self.PAGE_PLAYER or self.player_view.is_screen_locked:
+            self._cancel_space_hold()
+            return
+        c = self.player_view.controller
+        if not c.current_path or c.is_paused:
+            # Do NOT accidentally unpause when holding Space while paused.
+            return
+        self._space_saved_speed = float(c.speed)
+        self._space_hold_active = True
+        c.set_speed(
+            SPACE_HOLD_SPEED,
+            show_osd=False,
+            user_initiated=False,
+            temporary=True,
+        )
+        self.player_view.show_speed_hold_pill(f"{SPACE_HOLD_SPEED:.1f}x ▸▸")
+
+    def _cancel_space_hold(self) -> None:
+        self._space_hold_timer.stop()
+        was_holding = self._space_hold_active
+        saved_speed = self._space_saved_speed
+        self._space_pressed = False
+        self._space_hold_active = False
+        self._space_hold_elapsed = False
+        self._space_press_ts = None
+        self._space_saved_speed = None
+        if was_holding:
+            self.player_view.hide_speed_hold_pill()
+            if saved_speed is not None and self.player_view.controller.is_initialized:
+                self.player_view.controller.set_speed(
+                    saved_speed,
+                    show_osd=False,
+                    user_initiated=False,
+                    temporary=True,
+                )
+
+    def eventFilter(self, obj, event):  # type: ignore[override]
+        etype = event.type()
+        if etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+            key = event.key()
+            if key == Qt.Key.Key_Space:
+                if not self._is_player_key_event_eligible(obj):
+                    return super().eventFilter(obj, event)
+                if event.isAutoRepeat():
+                    return True
+                if self.player_view.is_screen_locked:
+                    self.player_view.show_overlays()
+                    return True
+                if event.modifiers() != Qt.KeyboardModifier.NoModifier:
+                    return super().eventFilter(obj, event)
+                if not self._space_pressed:
+                    self._space_pressed = True
+                    self._space_hold_active = False
+                    self._space_hold_elapsed = False
+                    self._space_press_ts = time.monotonic()
+                    self._space_saved_speed = None
+                    self._space_hold_timer.start()
+                return True
+            if key == Qt.Key.Key_Tab and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+                if not self._is_player_key_event_eligible(obj):
+                    return super().eventFilter(obj, event)
+                if event.isAutoRepeat():
+                    return True
+                if self.player_view.is_screen_locked:
+                    self.player_view.show_overlays()
+                    return True
+                self.player_view.skip_intro()
+                self.player_view.show_overlays()
+                return True
+        elif etype == QEvent.Type.KeyRelease and isinstance(event, QKeyEvent):
+            if event.key() == Qt.Key.Key_Space and (self._space_pressed or self._space_hold_active):
+                if event.isAutoRepeat():
+                    return True
+                was_holding = self._space_hold_active
+                hold_elapsed = self._space_hold_elapsed or (
+                    self._space_press_ts is not None
+                    and (time.monotonic() - self._space_press_ts) >= (SPACE_HOLD_THRESHOLD_MS / 1000.0)
+                )
+                saved_speed = self._space_saved_speed
+                self._space_hold_timer.stop()
+                self._space_pressed = False
+                self._space_hold_active = False
+                self._space_hold_elapsed = False
+                self._space_press_ts = None
+                self._space_saved_speed = None
+                if was_holding:
+                    self.player_view.hide_speed_hold_pill()
+                    if saved_speed is not None:
+                        self.player_view.controller.set_speed(
+                            saved_speed,
+                            show_osd=False,
+                            user_initiated=False,
+                            temporary=True,
+                        )
+                elif (
+                    not hold_elapsed
+                    and self.stack.currentIndex() == self.PAGE_PLAYER
+                    and not self.player_view.is_screen_locked
+                    and QApplication.activeModalWidget() is None
+                    and not _is_text_input_widget(QApplication.focusWidget())
+                ):
+                    self.player_view.controller.toggle_pause()
+                    self.player_view.show_overlays()
+                return True
+        return super().eventFilter(obj, event)
+
+    # ------------------------------------------------------------------
+    # Bookmarks & Per-Folder Playback Preference Slots
+    # ------------------------------------------------------------------
+    def _refresh_current_bookmarks(self, path: str | None = None) -> None:
+        target = path if path is not None else self.player_view.controller.current_path
+        if not target:
+            self.player_view.set_bookmarks([])
+            return
+        db_video = self.db.get_video_by_path(target)
+        if db_video is None:
+            self.player_view.set_bookmarks([])
+            return
+        self.player_view.set_bookmarks(self.db.get_bookmarks(db_video.id))
+
+    def _on_bookmarks_changed(self, video_id: int) -> None:
+        cur = self.player_view.controller.current_path
+        if not cur:
+            return
+        db_video = self.db.get_video_by_path(cur)
+        if db_video is not None and db_video.id == int(video_id):
+            self.player_view.set_bookmarks(self.db.get_bookmarks(db_video.id))
+
+    def _on_bookmark_add_requested(self, path: str, position_ms: int, label: str) -> None:
+        if not path:
+            return
+        db_video = self.db.get_video_by_path(path)
+        if db_video is None and Path(path).is_file():
+            db_video = self.db.register_external_video(path)
+        if db_video is None:
+            return
+        self.db.add_bookmark(db_video.id, position_ms, label)
+
+    def _on_bookmarks_clear_requested(self, path: str) -> None:
+        if not path:
+            return
+        db_video = self.db.get_video_by_path(path)
+        if db_video is not None:
+            self.db.clear_bookmarks(db_video.id)
+
+    def _current_folder_id_for_prefs(self) -> int | None:
+        if not self._remember_folder_prefs:
+            return None
+        cur = self.player_view.controller.current_path
+        if not cur:
+            return None
+        db_video = self.db.get_video_by_path(cur)
+        if db_video is None:
+            return None
+        return db_video.folder_id
+
+    def _on_user_audio_lang_changed(self, lang: str) -> None:
+        fid = self._current_folder_id_for_prefs()
+        if fid is not None and lang:
+            self.db.set_folder_audio_lang(fid, lang)
+
+    def _on_user_sub_lang_changed(self, lang: str) -> None:
+        fid = self._current_folder_id_for_prefs()
+        if fid is not None and lang:
+            self.db.set_folder_sub_lang(fid, lang)
+
+    def _on_user_speed_changed(self, speed: float) -> None:
+        fid = self._current_folder_id_for_prefs()
+        if fid is not None and not self._space_hold_active:
+            self.db.set_folder_speed(fid, speed)
 
     def _on_library_changed(self) -> None:
         self.library_view.schedule_refresh()
@@ -669,6 +959,8 @@ class MainWindow(QMainWindow):
             old_state = event.oldState()
             if is_min and not self._was_minimized:
                 self._was_minimized = True
+                self._cancel_space_hold()
+                self.player_view.hide_stats_overlay()
                 self.player_view.hide_overlays(force=True)
                 if (
                     not self._is_pip
@@ -708,6 +1000,7 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(30, self.player_view.sync_overlay_geometry)
         elif event.type() == QEvent.Type.ActivationChange:
             if not self.isActiveWindow():
+                self._cancel_space_hold()
                 if not self.player_view.has_active_popup_or_overlay():
                     self.player_view.hide_overlays()
             elif (
@@ -883,6 +1176,24 @@ class MainWindow(QMainWindow):
             self._auto_pip_on_minimize = (
                 self.db.get_setting(AUTO_PIP_ON_MINIMIZE_SETTING_KEY, "1") != "0"
             )
+            self._remember_folder_prefs = (
+                self.db.get_setting(REMEMBER_FOLDER_PREFS_SETTING_KEY, "1") != "0"
+            )
+            try:
+                self._skip_intro_seconds = max(
+                    5,
+                    min(
+                        600,
+                        int(
+                            self.db.get_setting(
+                                SKIP_INTRO_SECONDS_SETTING_KEY, str(DEFAULT_SKIP_INTRO_SECONDS)
+                            )
+                        ),
+                    ),
+                )
+            except ValueError:
+                self._skip_intro_seconds = DEFAULT_SKIP_INTRO_SECONDS
+            self.player_view.set_skip_intro_seconds(self._skip_intro_seconds)
             self.library_view.refresh()
 
     def open_subtitle_style_dialog(self) -> None:
@@ -1198,6 +1509,8 @@ class MainWindow(QMainWindow):
             self.folder_view.schedule_refresh()
 
     def _prepare_for_non_player_view(self) -> None:
+        self._cancel_space_hold()
+        self.player_view.hide_stats_overlay()
         leaving_player = self.stack.currentIndex() == self.PAGE_PLAYER
         was_actively_playing = self.player_view.is_actively_playing
         keep_mini_pip = self._in_mini_pip or (leaving_player and was_actively_playing)
@@ -1371,7 +1684,15 @@ class MainWindow(QMainWindow):
 
         audio_delay_ms = db_video.audio_delay_ms if db_video is not None else 0
         sub_delay_ms = db_video.sub_delay_ms if db_video is not None else 0
+        pref_audio_lang: str | None = None
+        pref_sub_lang: str | None = None
+        pref_speed: float | None = None
+        if self._remember_folder_prefs and db_video is not None:
+            pref_audio_lang, pref_sub_lang, pref_speed = self.db.get_folder_playback_prefs(
+                db_video.folder_id
+            )
 
+        self._cancel_space_hold()
         self.library_view.clear_selection()
         self.folder_view.clear_selection()
         self._exit_mini_pip(hide_player=False)
@@ -1388,7 +1709,11 @@ class MainWindow(QMainWindow):
             start_seconds=start_seconds,
             audio_delay_ms=audio_delay_ms,
             sub_delay_ms=sub_delay_ms,
+            pref_audio_lang=pref_audio_lang,
+            pref_sub_lang=pref_sub_lang,
+            pref_speed=pref_speed,
         )
+        self._refresh_current_bookmarks(path)
         self._update_playlist_nav()
         if self.player_view.controller.current_path:
             self._had_media_playback = True
@@ -1737,6 +2062,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._closing = True
+        self._cancel_space_hold()
+        if self._event_filter_installed:
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+            self._event_filter_installed = False
         self._sleep_timer.stop()
         self._volume_save_timer.stop()
         self._video_adj_save_timer.stop()
@@ -1761,6 +2092,7 @@ class MainWindow(QMainWindow):
                 self.scanner.metadata_ready.disconnect(self.db.on_metadata_ready)
                 self.scanner.thumbnail_ready.disconnect(self.db.on_thumbnail_ready)
                 self.db.metadata_needed.disconnect(self.scanner.queue_metadata)
+                self.player_view.progress_save_requested.disconnect(self.db.on_playback_progress)
             except Exception:
                 pass
         self.db.close()

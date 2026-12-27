@@ -21,6 +21,7 @@ from src.config import get_db_path
 from src.library.models import (
     CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY,
     WATCHED_THRESHOLD,
+    BookmarkRecord,
     FolderRecord,
     FolderWatchStat,
     LibraryStats,
@@ -73,12 +74,14 @@ class LibraryDatabase(QObject):
     video_updated = Signal(int)  # video_id
     roots_changed = Signal()
     queue_changed = Signal()
+    bookmarks_changed = Signal(int)  # video_id
     metadata_needed = Signal(list)  # list[tuple[path, need_probe, need_thumb]]
 
     def __init__(self, db_path: Path | str | None = None, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._db_path = Path(db_path) if db_path is not None else get_db_path()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._closed = False
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=True)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode = WAL")
@@ -106,7 +109,10 @@ class LibraryDatabase(QObject):
                 is_hidden INTEGER DEFAULT 0,
                 is_pinned INTEGER DEFAULT 0,
                 last_played_video_id INTEGER,
-                last_played_at INTEGER
+                last_played_at INTEGER,
+                pref_audio_lang TEXT,
+                pref_sub_lang TEXT,
+                pref_speed REAL
             );
 
             CREATE TABLE IF NOT EXISTS videos (
@@ -133,6 +139,15 @@ class LibraryDatabase(QObject):
                 video_id INTEGER UNIQUE NOT NULL,
                 position INTEGER NOT NULL,
                 added_at INTEGER NOT NULL,
+                FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id INTEGER PRIMARY KEY,
+                video_id INTEGER NOT NULL,
+                position_ms INTEGER NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
                 FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
             );
 
@@ -167,6 +182,18 @@ class LibraryDatabase(QObject):
                 self._conn.execute(
                     "ALTER TABLE folders ADD COLUMN last_played_at INTEGER"
                 )
+            if "pref_audio_lang" not in folder_cols:
+                self._conn.execute(
+                    "ALTER TABLE folders ADD COLUMN pref_audio_lang TEXT"
+                )
+            if "pref_sub_lang" not in folder_cols:
+                self._conn.execute(
+                    "ALTER TABLE folders ADD COLUMN pref_sub_lang TEXT"
+                )
+            if "pref_speed" not in folder_cols:
+                self._conn.execute(
+                    "ALTER TABLE folders ADD COLUMN pref_speed REAL"
+                )
 
             video_cols = {
                 str(r["name"])
@@ -195,6 +222,21 @@ class LibraryDatabase(QObject):
                     FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
                 )
                 """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                    id INTEGER PRIMARY KEY,
+                    video_id INTEGER NOT NULL,
+                    position_ms INTEGER NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
+                )
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_bookmarks_video_pos ON bookmarks(video_id, position_ms)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_videos_folder_id ON videos(folder_id)"
@@ -650,7 +692,7 @@ class LibraryDatabase(QObject):
     @Slot(str, int, int)
     def on_playback_progress(self, path: str, position_ms: int, duration_ms: int) -> None:
         """Persist resume timestamp, watched flag (>=90%), and folder Last Played."""
-        if not path:
+        if not path or self._closed:
             return
         norm = normalize_fs_path(path)
         row = self._conn.execute(
@@ -1386,6 +1428,7 @@ class LibraryDatabase(QObject):
             SELECT
                 f.id, f.path, f.name, f.is_hidden, COALESCE(f.is_pinned, 0) AS is_pinned,
                 f.last_played_video_id, f.last_played_at,
+                f.pref_audio_lang, f.pref_sub_lang, f.pref_speed,
                 COUNT(v.id) AS video_count,
                 COALESCE(SUM(CASE WHEN v.is_watched = 1 THEN 1 ELSE 0 END), 0) AS watched_count,
                 COALESCE(SUM(COALESCE(v.duration_ms, 0)), 0) AS total_duration_ms,
@@ -1422,6 +1465,9 @@ class LibraryDatabase(QObject):
                     int(r["last_played_video_id"]) if r["last_played_video_id"] is not None else None
                 ),
                 last_played_at=int(r["last_played_at"]) if r["last_played_at"] is not None else None,
+                pref_audio_lang=str(r["pref_audio_lang"]) if r["pref_audio_lang"] is not None else None,
+                pref_sub_lang=str(r["pref_sub_lang"]) if r["pref_sub_lang"] is not None else None,
+                pref_speed=float(r["pref_speed"]) if r["pref_speed"] is not None else None,
                 video_count=int(r["video_count"] or 0),
                 watched_count=int(r["watched_count"] or 0),
                 total_duration_ms=int(r["total_duration_ms"] or 0),
@@ -1480,6 +1526,7 @@ class LibraryDatabase(QObject):
             SELECT
                 f.id, f.path, f.name, f.is_hidden, COALESCE(f.is_pinned, 0) AS is_pinned,
                 f.last_played_video_id, f.last_played_at,
+                f.pref_audio_lang, f.pref_sub_lang, f.pref_speed,
                 COUNT(v.id) AS video_count,
                 COALESCE(SUM(CASE WHEN v.is_watched = 1 THEN 1 ELSE 0 END), 0) AS watched_count,
                 COALESCE(SUM(COALESCE(v.duration_ms, 0)), 0) AS total_duration_ms,
@@ -1510,6 +1557,9 @@ class LibraryDatabase(QObject):
                 int(row["last_played_video_id"]) if row["last_played_video_id"] is not None else None
             ),
             last_played_at=int(row["last_played_at"]) if row["last_played_at"] is not None else None,
+            pref_audio_lang=str(row["pref_audio_lang"]) if row["pref_audio_lang"] is not None else None,
+            pref_sub_lang=str(row["pref_sub_lang"]) if row["pref_sub_lang"] is not None else None,
+            pref_speed=float(row["pref_speed"]) if row["pref_speed"] is not None else None,
             video_count=int(row["video_count"] or 0),
             watched_count=int(row["watched_count"] or 0),
             total_duration_ms=int(row["total_duration_ms"] or 0),
@@ -1741,7 +1791,159 @@ class LibraryDatabase(QObject):
         return videos
 
     def close(self) -> None:
+        self._closed = True
         try:
             self._conn.close()
         except Exception as exc:
             log.debug("SQLite close error: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Per-Video Scene Bookmarks
+    # ------------------------------------------------------------------
+    def get_bookmarks(self, video_id: int) -> list[BookmarkRecord]:
+        rows = self._conn.execute(
+            """
+            SELECT id, video_id, position_ms, label, created_at
+            FROM bookmarks
+            WHERE video_id = ?
+            ORDER BY position_ms ASC, id ASC
+            """,
+            (int(video_id),),
+        ).fetchall()
+        return [
+            BookmarkRecord(
+                id=int(r["id"]),
+                video_id=int(r["video_id"]),
+                position_ms=int(r["position_ms"]),
+                label=str(r["label"] or ""),
+                created_at=int(r["created_at"] or 0),
+            )
+            for r in rows
+        ]
+
+    def add_bookmark(
+        self, video_id: int, position_ms: int, label: str = ""
+    ) -> BookmarkRecord | None:
+        exists = self._conn.execute(
+            "SELECT 1 FROM videos WHERE id = ?",
+            (int(video_id),),
+        ).fetchone()
+        if not exists:
+            return None
+        pos = max(0, int(position_ms))
+        clean_label = str(label or "").strip()
+        now = int(time.time())
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO bookmarks (video_id, position_ms, label, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (int(video_id), pos, clean_label, now),
+            )
+            bid = int(cur.lastrowid)
+        self.bookmarks_changed.emit(int(video_id))
+        return BookmarkRecord(
+            id=bid,
+            video_id=int(video_id),
+            position_ms=pos,
+            label=clean_label,
+            created_at=now,
+        )
+
+    def update_bookmark_label(self, bookmark_id: int, label: str) -> bool:
+        row = self._conn.execute(
+            "SELECT video_id FROM bookmarks WHERE id = ?",
+            (int(bookmark_id),),
+        ).fetchone()
+        if not row:
+            return False
+        video_id = int(row["video_id"])
+        clean_label = str(label or "").strip()
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE bookmarks SET label = ? WHERE id = ?",
+                (clean_label, int(bookmark_id)),
+            )
+            updated = cur.rowcount > 0
+        if updated:
+            self.bookmarks_changed.emit(video_id)
+        return updated
+
+    def delete_bookmark(self, bookmark_id: int) -> bool:
+        row = self._conn.execute(
+            "SELECT video_id FROM bookmarks WHERE id = ?",
+            (int(bookmark_id),),
+        ).fetchone()
+        if not row:
+            return False
+        video_id = int(row["video_id"])
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM bookmarks WHERE id = ?",
+                (int(bookmark_id),),
+            )
+            deleted = cur.rowcount > 0
+        if deleted:
+            self.bookmarks_changed.emit(video_id)
+        return deleted
+
+    def clear_bookmarks(self, video_id: int) -> int:
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM bookmarks WHERE video_id = ?",
+                (int(video_id),),
+            )
+            count = max(0, cur.rowcount)
+        if count > 0:
+            self.bookmarks_changed.emit(int(video_id))
+        return count
+
+    # ------------------------------------------------------------------
+    # Per-Folder Playback Preferences (Language & Speed Memory)
+    # ------------------------------------------------------------------
+    def get_folder_playback_prefs(
+        self, folder_id: int
+    ) -> tuple[str | None, str | None, float | None]:
+        row = self._conn.execute(
+            """
+            SELECT pref_audio_lang, pref_sub_lang, pref_speed
+            FROM folders
+            WHERE id = ?
+            """,
+            (int(folder_id),),
+        ).fetchone()
+        if not row:
+            return (None, None, None)
+        audio_lang = str(row["pref_audio_lang"]) if row["pref_audio_lang"] is not None else None
+        sub_lang = str(row["pref_sub_lang"]) if row["pref_sub_lang"] is not None else None
+        speed = float(row["pref_speed"]) if row["pref_speed"] is not None else None
+        return (audio_lang, sub_lang, speed)
+
+    def set_folder_audio_lang(self, folder_id: int, lang: str | None) -> None:
+        val = str(lang).strip().lower() if lang is not None else None
+        if val == "":
+            val = None
+        with self._conn:
+            self._conn.execute(
+                "UPDATE folders SET pref_audio_lang = ? WHERE id = ?",
+                (val, int(folder_id)),
+            )
+
+    def set_folder_sub_lang(self, folder_id: int, lang: str | None) -> None:
+        val = str(lang).strip().lower() if lang is not None else None
+        if val == "":
+            val = None
+        with self._conn:
+            self._conn.execute(
+                "UPDATE folders SET pref_sub_lang = ? WHERE id = ?",
+                (val, int(folder_id)),
+            )
+
+    def set_folder_speed(self, folder_id: int, speed: float | None) -> None:
+        val = round(float(speed), 2) if speed is not None else None
+        with self._conn:
+            self._conn.execute(
+                "UPDATE folders SET pref_speed = ? WHERE id = ?",
+                (val, int(folder_id)),
+            )

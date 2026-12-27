@@ -19,9 +19,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.library.models import format_display_filename
+from src.library.models import (
+    DEFAULT_SKIP_INTRO_SECONDS,
+    BookmarkRecord,
+    format_display_filename,
+)
 from src.player.adjustments import AudioEqualizer, VideoAdjustments
 from src.player.controls import SeekSlider, VectorIconButton, VolumeSlider
+from src.player.stats_overlay import SpeedHoldPill, StatsOverlay
 from src.player.mpv_widget import (
     ASPECT_RATIOS,
     CROP_RATIOS,
@@ -202,6 +207,13 @@ class PlayerView(QWidget):
     volume_setting_changed = Signal(float)
     video_adjustments_setting_changed = Signal(object)  # VideoAdjustments
     audio_equalizer_setting_changed = Signal(object)  # AudioEqualizer
+    audio_normalize_setting_changed = Signal(bool)
+    bookmark_add_requested = Signal(str, int, str)  # path, position_ms, label
+    bookmark_delete_requested = Signal(int)  # bookmark_id
+    bookmarks_clear_requested = Signal(str)  # path
+    user_audio_lang_changed = Signal(str)
+    user_sub_lang_changed = Signal(str)
+    user_speed_changed = Signal(float)
 
     def __init__(self, parent: QWidget | None = None, thumbs_dir: Path | None = None) -> None:
         super().__init__(parent)
@@ -222,10 +234,15 @@ class PlayerView(QWidget):
         self._video_popup: VideoAdjustmentsPopup | None = None
         self._eq_popup: AudioEqualizerPopup | None = None
         self._sleep_popup: SleepTimerPopup | None = None
+        self._speed_pill: SpeedHoldPill | None = None
+        self._stats_overlay: StatsOverlay | None = None
         self._active_popup: OverlayPopup | None = None
         self._overlays_visible = False
         self._mini_pip_bar_visible = False
         self._unlock_visible = False
+        self._stats_visible = False
+        self._skip_intro_seconds = DEFAULT_SKIP_INTRO_SECONDS
+        self._bookmarks: list[BookmarkRecord] = []
         self._menu_open = False
         self._seeking = False
         self._duration = 0.0
@@ -266,6 +283,9 @@ class PlayerView(QWidget):
         self._frame_btn: VectorIconButton | None = None
         self._speed_btn: QPushButton | None = None
         self._aspect_btn: QPushButton | None = None
+        self._chapters_btn: QPushButton | None = None
+        self._skip_intro_btn: QPushButton | None = None
+        self._bookmark_btn: QPushButton | None = None
         self._pic_btn: QPushButton | None = None
         self._eq_btn: QPushButton | None = None
         self._audio_btn: QPushButton | None = None
@@ -317,6 +337,101 @@ class PlayerView(QWidget):
     def is_actively_playing(self) -> bool:
         return bool(self.controller.current_path) and not self.controller.is_paused
 
+    @property
+    def skip_intro_seconds(self) -> int:
+        return self._skip_intro_seconds
+
+    @property
+    def stats_overlay_visible(self) -> bool:
+        return bool(self._stats_visible and self._stats_overlay is not None and self._stats_overlay.isVisible())
+
+    def set_skip_intro_seconds(self, seconds: int) -> None:
+        self._skip_intro_seconds = max(5, min(600, int(seconds)))
+        if self._skip_intro_btn is not None:
+            self._skip_intro_btn.setText(f"Skip +{self._skip_intro_seconds}s")
+            self._skip_intro_btn.setToolTip(
+                f"Skip Intro / Jump forward {self._skip_intro_seconds}s (Tab)"
+            )
+
+    def set_bookmarks(self, bookmarks: list[BookmarkRecord]) -> None:
+        self._bookmarks = list(bookmarks or [])
+        if self._seek_slider is not None:
+            self._seek_slider.set_bookmarks(self._bookmarks)
+        self._update_bookmark_button()
+
+    def _update_bookmark_button(self) -> None:
+        if self._bookmark_btn is None:
+            return
+        count = len(self._bookmarks)
+        self._bookmark_btn.setText(f"BM:{count} ▾" if count > 0 else "BM ▾")
+        self._bookmark_btn.setProperty("activeState", count > 0)
+        self._bookmark_btn.setToolTip(
+            f"Scene Bookmarks ({count}) — Ctrl+B to add" if count > 0 else "Scene Bookmarks (Ctrl+B)"
+        )
+        _repolish(self._bookmark_btn)
+
+    def _update_chapters_button(self) -> None:
+        if self._chapters_btn is None:
+            return
+        has_chapters = bool(self.controller.chapters)
+        self._chapters_btn.setVisible(has_chapters and not self._is_pip)
+        if has_chapters:
+            self._chapters_btn.setText(f"Ch:{len(self.controller.chapters)} ▾")
+            self._chapters_btn.setToolTip(
+                f"Chapters ({len(self.controller.chapters)}) — PageUp / PageDown"
+            )
+
+    def skip_intro(self) -> None:
+        if not self.controller.current_path:
+            return
+        sec = self._skip_intro_seconds
+        self.controller.seek_relative(sec)
+        self.controller.show_osd(f"Skip Intro (+{sec}s)", 1000)
+
+    def show_speed_hold_pill(self, text: str = "2.0x ▸▸") -> None:
+        if self._speed_pill is None:
+            return
+        self._speed_pill.set_text(text)
+        top_offset = (
+            TOP_BAR_HEIGHT + OVERLAY_MARGIN + 10
+            if self._overlays_visible
+            else OVERLAY_MARGIN + 8
+        )
+        self._speed_pill.show_centered_near_top(self.surface, top_offset=top_offset)
+
+    def hide_speed_hold_pill(self) -> None:
+        if self._speed_pill is not None and self._speed_pill.isVisible():
+            self._speed_pill.hide()
+
+    def toggle_stats_overlay(self) -> bool:
+        if self._stats_overlay is None:
+            return False
+        if self._stats_visible:
+            self.hide_stats_overlay()
+            return False
+        if not self._is_active_view or self._in_mini_pip:
+            return False
+        win = self._owner_window or self.window()
+        if win is not None and (win.isMinimized() or not win.isVisible()):
+            return False
+        self._stats_visible = True
+        top_offset = (
+            TOP_BAR_HEIGHT + OVERLAY_MARGIN + 10
+            if self._overlays_visible
+            else OVERLAY_MARGIN + 8
+        )
+        self._stats_overlay.show_at_top_left(
+            self.surface,
+            left_offset=OVERLAY_MARGIN,
+            top_offset=top_offset,
+        )
+        return True
+
+    def hide_stats_overlay(self) -> None:
+        self._stats_visible = False
+        if self._stats_overlay is not None:
+            self._stats_overlay.hide_overlay()
+
     def configure_defaults(
         self,
         hwdec_enabled: bool = True,
@@ -325,14 +440,18 @@ class PlayerView(QWidget):
         subtitle_style: SubtitleStyle | None = None,
         video_adjustments: VideoAdjustments | None = None,
         audio_equalizer: AudioEqualizer | None = None,
+        audio_normalize: bool = False,
+        skip_intro_seconds: int = DEFAULT_SKIP_INTRO_SECONDS,
     ) -> None:
         self._autoplay_next = bool(autoplay_next)
+        self.set_skip_intro_seconds(skip_intro_seconds)
         self.controller.configure_defaults(
             hwdec_enabled=hwdec_enabled,
             volume=volume,
             subtitle_style=subtitle_style,
             video_adjustments=video_adjustments,
             audio_equalizer=audio_equalizer,
+            audio_normalize=audio_normalize,
         )
         if self._autoplay_btn is not None:
             self._autoplay_btn.setChecked(self._autoplay_next)
@@ -340,6 +459,7 @@ class PlayerView(QWidget):
             self._video_popup.set_adjustments(self.controller.video_adjustments, emit_signal=False)
         if self._eq_popup is not None:
             self._eq_popup.set_equalizer(self.controller.audio_equalizer, emit_signal=False)
+            self._eq_popup.set_normalize(self.controller.audio_normalize, emit_signal=False)
         self._update_hw_button_label()
         self._update_pic_button()
         self._update_eq_button()
@@ -418,8 +538,23 @@ class PlayerView(QWidget):
         pip_close_btn.clicked.connect(self.close_window_requested.emit)
         pip_close_btn.setVisible(False)
 
+        chapters_btn = self._make_overlay_btn(
+            "Ch ▾",
+            "MKV Chapters (PageUp / PageDown)",
+        )
+        chapters_btn.clicked.connect(self._show_chapters_menu)
+        chapters_btn.setVisible(False)
+
+        skip_intro_btn = self._make_overlay_btn(
+            f"Skip +{self._skip_intro_seconds}s",
+            f"Skip Intro / Jump forward {self._skip_intro_seconds}s (Tab)",
+        )
+        skip_intro_btn.clicked.connect(self.skip_intro)
+
         top_layout.addWidget(back_btn)
         top_layout.addWidget(title_label, 1)
+        top_layout.addWidget(chapters_btn)
+        top_layout.addWidget(skip_intro_btn)
         top_layout.addWidget(autoplay_btn)
         top_layout.addWidget(queue_btn)
         top_layout.addWidget(open_btn)
@@ -533,6 +668,12 @@ class PlayerView(QWidget):
         )
         aspect_btn.clicked.connect(self._show_aspect_menu)
 
+        bookmark_btn = self._make_overlay_btn(
+            "BM ▾",
+            "Scene Bookmarks (Ctrl+B)",
+        )
+        bookmark_btn.clicked.connect(self._show_bookmarks_menu)
+
         pic_btn = self._make_overlay_btn(
             "Pic",
             "Video Picture Adjustments (Brightness, Contrast, Saturation, Gamma, Night Mode)",
@@ -582,6 +723,7 @@ class PlayerView(QWidget):
         controls_row.addWidget(ab_btn)
         controls_row.addWidget(frame_btn)
         controls_row.addWidget(speed_btn)
+        controls_row.addWidget(bookmark_btn)
         controls_row.addWidget(aspect_btn)
         controls_row.addWidget(pic_btn)
         controls_row.addWidget(eq_btn)
@@ -599,8 +741,13 @@ class PlayerView(QWidget):
         video_popup.adjustments_changed.connect(self._on_video_popup_changed)
         video_popup.closed.connect(self._on_popup_closed)
 
-        eq_popup = AudioEqualizerPopup(main_window, initial=self.controller.audio_equalizer)
+        eq_popup = AudioEqualizerPopup(
+            main_window,
+            initial=self.controller.audio_equalizer,
+            initial_normalize=self.controller.audio_normalize,
+        )
         eq_popup.equalizer_changed.connect(self._on_eq_popup_changed)
+        eq_popup.normalize_toggled.connect(self._on_normalize_toggled)
         eq_popup.closed.connect(self._on_popup_closed)
 
         sleep_popup = SleepTimerPopup(main_window)
@@ -610,6 +757,9 @@ class PlayerView(QWidget):
         sleep_popup.timer_cancelled.connect(self.sleep_timer_cancel_requested.emit)
         sleep_popup.closed.connect(self._on_popup_closed)
 
+        speed_pill = SpeedHoldPill(main_window)
+        stats_overlay = StatsOverlay(main_window, self.controller.get_stats_snapshot)
+
         self._top_bar = top_bar
         self._bottom_bar = bottom_bar
         self._mini_pip_bar = mini_pip_bar
@@ -617,6 +767,8 @@ class PlayerView(QWidget):
         self._video_popup = video_popup
         self._eq_popup = eq_popup
         self._sleep_popup = sleep_popup
+        self._speed_pill = speed_pill
+        self._stats_overlay = stats_overlay
         self._back_btn = back_btn
         self._title_label = title_label
         self._autoplay_btn = autoplay_btn
@@ -642,6 +794,9 @@ class PlayerView(QWidget):
         self._frame_btn = frame_btn
         self._speed_btn = speed_btn
         self._aspect_btn = aspect_btn
+        self._chapters_btn = chapters_btn
+        self._skip_intro_btn = skip_intro_btn
+        self._bookmark_btn = bookmark_btn
         self._pic_btn = pic_btn
         self._eq_btn = eq_btn
         self._audio_btn = audio_btn
@@ -657,6 +812,8 @@ class PlayerView(QWidget):
         self._on_ab_loop(*self.controller.ab_loop)
         self._on_speed(self.controller.speed)
         self._update_aspect_button()
+        self._update_chapters_button()
+        self._update_bookmark_button()
         self._update_pic_button()
         self._update_eq_button()
         self._update_audio_button()
@@ -703,6 +860,12 @@ class PlayerView(QWidget):
         c.zoom_changed.connect(lambda _z: self._update_aspect_button())
         c.video_adjustments_changed.connect(self._on_video_adjustments_changed)
         c.audio_equalizer_changed.connect(self._on_audio_equalizer_changed)
+        c.audio_normalize_changed.connect(lambda _en: self._update_eq_button())
+        c.chapters_changed.connect(self._on_chapters_changed)
+        c.chapter_index_changed.connect(lambda _idx: self._update_chapters_button())
+        c.user_audio_lang_changed.connect(self.user_audio_lang_changed.emit)
+        c.user_sub_lang_changed.connect(self.user_sub_lang_changed.emit)
+        c.user_speed_changed.connect(self.user_speed_changed.emit)
         c.loop_mode_changed.connect(self._on_loop_mode)
         c.ab_loop_changed.connect(self._on_ab_loop)
         c.tracks_changed.connect(self._on_tracks_changed)
@@ -754,20 +917,31 @@ class PlayerView(QWidget):
         start_seconds: float | None = None,
         audio_delay_ms: int = 0,
         sub_delay_ms: int = 0,
+        pref_audio_lang: str | None = None,
+        pref_sub_lang: str | None = None,
+        pref_speed: float | None = None,
     ) -> None:
         # Flush resume timestamp for previously playing video before switching
         self.save_current_progress()
         self.ensure_initialized()
         self.set_title(format_display_filename(path), tooltip=Path(path).name)
         self._duration = 0.0
+        self._bookmarks = []
         if self._seek_slider is not None:
             self._seek_slider.set_media_source(path, 0.0)
             self._seek_slider.set_ab_markers(None, None)
+            self._seek_slider.set_chapters([])
+            self._seek_slider.set_bookmarks([])
+        self._update_bookmark_button()
+        self._update_chapters_button()
         self.controller.load_file(
             path,
             start_seconds=start_seconds,
             audio_delay_ms=audio_delay_ms,
             sub_delay_ms=sub_delay_ms,
+            pref_audio_lang=pref_audio_lang,
+            pref_sub_lang=pref_sub_lang,
+            pref_speed=pref_speed,
         )
         self._update_audio_button()
         self._update_sub_button()
@@ -795,17 +969,24 @@ class PlayerView(QWidget):
 
     def stop_and_clear(self) -> None:
         self._save_timer.stop()
+        self.hide_speed_hold_pill()
+        self.hide_stats_overlay()
         self.controller.stop()
         self._duration = 0.0
+        self._bookmarks = []
         self.set_title("No video loaded")
         if self._time_label is not None:
             self._time_label.setText("00:00 / 00:00")
         if self._seek_slider is not None:
             self._seek_slider.set_media_source(None, 0.0)
             self._seek_slider.set_ab_markers(None, None)
+            self._seek_slider.set_chapters([])
+            self._seek_slider.set_bookmarks([])
             self._seek_slider.blockSignals(True)
             self._seek_slider.setValue(0)
             self._seek_slider.blockSignals(False)
+        self._update_bookmark_button()
+        self._update_chapters_button()
 
     def set_active(self, active: bool) -> None:
         self._is_active_view = active
@@ -818,6 +999,8 @@ class PlayerView(QWidget):
         else:
             self.save_current_progress()
             self._save_timer.stop()
+            self.hide_speed_hold_pill()
+            self.hide_stats_overlay()
             if not self._in_mini_pip:
                 self._cursor_timer.stop()
             self._auto_hide_timer.stop()
@@ -841,6 +1024,8 @@ class PlayerView(QWidget):
         if enabled:
             self._is_active_view = False
             self._auto_hide_timer.stop()
+            self.hide_speed_hold_pill()
+            self.hide_stats_overlay()
             self.hide_overlays(force=True)
             self._set_cursor_hidden(False)
             self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -913,9 +1098,21 @@ class PlayerView(QWidget):
                 self._bottom_outer.setSpacing(6)
 
         # Top bar compact vs full controls
-        for w in (self._back_btn, self._autoplay_btn, self._queue_btn, self._open_btn, self._hw_btn, self._sleep_btn, self._lock_btn):
+        for w in (
+            self._back_btn,
+            self._chapters_btn,
+            self._skip_intro_btn,
+            self._autoplay_btn,
+            self._queue_btn,
+            self._open_btn,
+            self._hw_btn,
+            self._sleep_btn,
+            self._lock_btn,
+        ):
             if w is not None:
                 w.setVisible(not enabled)
+        if not enabled:
+            self._update_chapters_button()
         if self._pip_close_btn is not None:
             self._pip_close_btn.setVisible(enabled)
         if self._pip_btn is not None:
@@ -936,6 +1133,7 @@ class PlayerView(QWidget):
             self._ab_btn,
             self._frame_btn,
             self._speed_btn,
+            self._bookmark_btn,
             self._aspect_btn,
             self._pic_btn,
             self._eq_btn,
@@ -1015,6 +1213,8 @@ class PlayerView(QWidget):
             self._video_popup,
             self._eq_popup,
             self._sleep_popup,
+            self._speed_pill,
+            self._stats_overlay,
         ):
             if win is not None:
                 windows.append(win)
@@ -1089,6 +1289,20 @@ class PlayerView(QWidget):
         self._update_elided_title()
         if self._active_popup is not None and self._active_popup.isVisible():
             self._active_popup.reposition()
+        if self._stats_visible and self._stats_overlay is not None and self._stats_overlay.isVisible():
+            top_off = (
+                TOP_BAR_HEIGHT + OVERLAY_MARGIN + 10
+                if self._overlays_visible
+                else OVERLAY_MARGIN + 8
+            )
+            self._stats_overlay.reposition(self.surface, left_offset=OVERLAY_MARGIN, top_offset=top_off)
+        if self._speed_pill is not None and self._speed_pill.isVisible():
+            top_off = (
+                TOP_BAR_HEIGHT + OVERLAY_MARGIN + 10
+                if self._overlays_visible
+                else OVERLAY_MARGIN + 8
+            )
+            self._speed_pill.show_centered_near_top(self.surface, top_offset=top_off)
         if self._overlays_visible or self._unlock_visible:
             self.raise_overlays()
 
@@ -1346,6 +1560,8 @@ class PlayerView(QWidget):
             return
         win = self._owner_window or self.window()
         if win is not None and win.isMinimized():
+            self.hide_speed_hold_pill()
+            self.hide_stats_overlay()
             self.hide_overlays(force=True)
             return
         if self._in_mini_pip:
@@ -1423,6 +1639,7 @@ class PlayerView(QWidget):
     def _toggle_eq_popup(self) -> None:
         if self._eq_popup is not None:
             self._eq_popup.set_equalizer(self.controller.audio_equalizer, emit_signal=False)
+            self._eq_popup.set_normalize(self.controller.audio_normalize, emit_signal=False)
         self._toggle_popup(self._eq_popup, self._eq_btn, direction="above")
 
     def _toggle_sleep_popup(self) -> None:
@@ -1441,6 +1658,103 @@ class PlayerView(QWidget):
     def _on_eq_popup_changed(self, eq: AudioEqualizer) -> None:
         self.controller.set_audio_equalizer(eq, show_osd=False)
         self.audio_equalizer_setting_changed.emit(eq)
+
+    def _on_normalize_toggled(self, enabled: bool) -> None:
+        self.controller.set_audio_normalize(enabled, show_osd=True)
+        self.audio_normalize_setting_changed.emit(bool(enabled))
+
+    def _on_chapters_changed(self, chapters: list) -> None:
+        if self._seek_slider is not None:
+            self._seek_slider.set_chapters(chapters)
+        self._update_chapters_button()
+
+    def _show_chapters_menu(self) -> None:
+        chapters = self.controller.chapters
+        if not chapters:
+            return
+        menu = QMenu(self._owner_window or self)
+        prev_act = menu.addAction("Previous Chapter   PageUp")
+        prev_act.triggered.connect(self.controller.prev_chapter)
+        next_act = menu.addAction("Next Chapter   PageDown")
+        next_act.triggered.connect(self.controller.next_chapter)
+        menu.addSeparator()
+
+        group = QActionGroup(menu)
+        group.setExclusive(True)
+        cur_idx = self.controller.current_chapter
+        for idx, ch in enumerate(chapters):
+            t_str = format_time(float(ch.get("time", 0.0)))
+            title = str(ch.get("title") or f"Chapter {idx + 1}")
+            act = QAction(f"{t_str} — {title}", menu)
+            act.setCheckable(True)
+            act.setChecked(idx == cur_idx)
+            act.triggered.connect(lambda _c, i=idx: self.controller.seek_chapter(i))
+            group.addAction(act)
+            menu.addAction(act)
+
+        self._exec_menu_above(self._chapters_btn, menu)
+
+    def default_bookmark_label(self) -> str:
+        pos = max(0.0, self.controller.time_pos)
+        ch = self.controller.chapter_at_time(pos)
+        if ch is not None and str(ch.get("title") or "").strip():
+            return f"{str(ch['title']).strip()} ({format_time(pos)})"
+        return format_time(pos)
+
+    def prompt_add_bookmark(self) -> None:
+        cur_path = self.controller.current_path
+        if not cur_path:
+            return
+        from PySide6.QtWidgets import QInputDialog  # noqa: PLC0415
+
+        default_label = self.default_bookmark_label()
+        pos_ms = int(max(0.0, self.controller.time_pos) * 1000)
+        label, ok = QInputDialog.getText(
+            self._owner_window or self,
+            "Add Bookmark",
+            f"Label for bookmark at {format_time(pos_ms / 1000.0)}:",
+            text=default_label,
+        )
+        if not ok:
+            return
+        final_label = label.strip() or default_label
+        self.bookmark_add_requested.emit(cur_path, pos_ms, final_label)
+        self.controller.show_osd(f"Bookmarked: {final_label}", 1200)
+
+    def _show_bookmarks_menu(self) -> None:
+        menu = QMenu(self._owner_window or self)
+        pos_str = format_time(max(0.0, self.controller.time_pos))
+        add_act = menu.addAction(f"Add Bookmark at {pos_str}…   Ctrl+B")
+        add_act.setEnabled(self.controller.current_path is not None)
+        add_act.triggered.connect(self.prompt_add_bookmark)
+        menu.addSeparator()
+
+        if self._bookmarks:
+            for bm in self._bookmarks:
+                t_sec = bm.position_ms / 1000.0
+                label = bm.label.strip() or format_time(t_sec)
+                act = menu.addAction(f"★ {format_time(t_sec)} — {label}")
+                act.triggered.connect(
+                    lambda _c, sec=t_sec: self.controller.seek_absolute(sec)
+                )
+            menu.addSeparator()
+            del_menu = menu.addMenu("Delete Bookmark")
+            for bm in self._bookmarks:
+                t_sec = bm.position_ms / 1000.0
+                label = bm.label.strip() or format_time(t_sec)
+                dact = del_menu.addAction(f"Delete: {format_time(t_sec)} — {label}")
+                dact.triggered.connect(
+                    lambda _c, bid=bm.id: self.bookmark_delete_requested.emit(bid)
+                )
+            clear_act = menu.addAction("Clear All Bookmarks")
+            clear_act.triggered.connect(
+                lambda: self.bookmarks_clear_requested.emit(self.controller.current_path or "")
+            )
+        else:
+            empty_act = menu.addAction("No bookmarks for this video")
+            empty_act.setEnabled(False)
+
+        self._exec_menu_above(self._bookmark_btn, menu)
 
     # ------------------------------------------------------------------
     # Popup Menus (Speed, Aspect/Crop/Zoom, Audio Tracks & Delay)
@@ -1900,7 +2214,18 @@ class PlayerView(QWidget):
         if self._eq_btn is None:
             return
         eq = self.controller.audio_equalizer
-        if not eq.enabled:
+        norm = self.controller.audio_normalize
+        eq_active = eq.enabled and not eq.is_flat
+        if norm and eq_active:
+            self._eq_btn.setText("EQ+N")
+            self._eq_btn.setProperty("activeState", True)
+            preamp_note = f", preamp {eq.preamp_db:g} dB" if eq.preamp_db < 0 else ""
+            self._eq_btn.setToolTip(f"Audio Equalizer ({eq.preset_name}{preamp_note}) + Normalize Audio")
+        elif norm:
+            self._eq_btn.setText("EQ·N")
+            self._eq_btn.setProperty("activeState", True)
+            self._eq_btn.setToolTip("Normalize Audio active (dynaudnorm)")
+        elif not eq.enabled:
             self._eq_btn.setText("EQ Off")
             self._eq_btn.setProperty("activeState", False)
             self._eq_btn.setToolTip(f"Audio Equalizer bypassed ({eq.preset_name})")
@@ -1981,6 +2306,8 @@ class PlayerView(QWidget):
         self.surface.cancel_pending_click()
         self._screen_locked = False
         self._in_mini_pip = False
+        self.hide_speed_hold_pill()
+        self.hide_stats_overlay()
         self.hide_overlays(force=True)
         if self._seek_slider is not None:
             self._seek_slider.shutdown()
@@ -1992,6 +2319,8 @@ class PlayerView(QWidget):
             self._video_popup,
             self._eq_popup,
             self._sleep_popup,
+            self._speed_pill,
+            self._stats_overlay,
         ):
             if win is not None:
                 win.close()

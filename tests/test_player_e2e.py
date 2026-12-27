@@ -120,11 +120,14 @@ def test_full_player_spec_e2e(qtbot, tmp_path: Path, app_appdata: Path, media_bu
         assert pv._top_bar.sizeHint().width() <= 912
         assert pv._bottom_bar.sizeHint().width() <= 912
         bound_keys = {sc.key().toString() for sc in win._player_shortcuts}
+        assert "Space" not in bound_keys
+        assert win._event_filter_installed is True
         for key in (
-            "Space", "F", "Esc", "Left", "Right", "Shift+Left", "Shift+Right",
+            "F", "Esc", "Left", "Right", "Shift+Left", "Shift+Right",
             "Ctrl+Left", "Ctrl+Right", "Up", "Down", "M", "N", "P",
             "[", "]", "-", "+", "Shift+=", "=", "A", "C", "V", "Shift+V",
             "B", "G", "H", "J", "K", "E", "L", "Shift+L", "Alt+P",
+            "PgUp", "PgDown", "Ctrl+B", "I",
         ):
             assert key in bound_keys, f"Missing shortcut: {key}"
         assert "Shift+S" not in bound_keys

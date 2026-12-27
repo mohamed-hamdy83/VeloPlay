@@ -504,15 +504,22 @@ class VideoAdjustmentsPopup(OverlayPopup):
 
 
 class AudioEqualizerPopup(OverlayPopup):
-    """Upward-opening 10-band Audio Equalizer popup with presets and Reset."""
+    """Upward-opening 10-band Audio Equalizer popup with presets, Reset, and Normalize Audio."""
 
     equalizer_changed = Signal(object)  # AudioEqualizer
+    normalize_toggled = Signal(bool)
 
-    def __init__(self, owner_window: QWidget, initial: AudioEqualizer | None = None) -> None:
+    def __init__(
+        self,
+        owner_window: QWidget,
+        initial: AudioEqualizer | None = None,
+        initial_normalize: bool = False,
+    ) -> None:
         super().__init__(owner_window, "Audio Equalizer")
         self.setMinimumWidth(468)
         self._updating = False
         self._enabled = True
+        self._normalize_enabled = bool(initial_normalize)
         self._sliders: list[EqualizerBandSlider] = []
         self._gain_labels: list[QLabel] = []
         self._preset_buttons: dict[str, QPushButton] = {}
@@ -602,10 +609,30 @@ class AudioEqualizerPopup(OverlayPopup):
         sep.setStyleSheet("color: #2A2F38; background-color: #2A2F38; max-height: 1px;")
         self._card_layout.addWidget(sep)
 
+        norm_row = QHBoxLayout()
+        norm_row.setContentsMargins(0, 0, 0, 0)
+        norm_row.setSpacing(8)
+        norm_info = QLabel("Dialogue / Loudness Normalization (dynaudnorm)")
+        norm_info.setObjectName("mutedLabel")
+        self.normalize_btn = QPushButton("Normalize Audio")
+        self.normalize_btn.setObjectName("segmentBtn")
+        self.normalize_btn.setCheckable(True)
+        self.normalize_btn.setChecked(self._normalize_enabled)
+        self.normalize_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.normalize_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.normalize_btn.setToolTip(
+            "One-click dialogue boost & loudness leveling via @velo_norm:lavfi=[dynaudnorm=f=150:g=15]\n"
+            "Coexists with @velo_eq, audio delay, and 200% volume boost."
+        )
+        self.normalize_btn.toggled.connect(self._on_normalize_toggled)
+        norm_row.addWidget(norm_info, 1)
+        norm_row.addWidget(self.normalize_btn)
+        self._card_layout.addLayout(norm_row)
+
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(8)
-        hint = QLabel("Live @velo_eq filter · headroom & limiter · preserves delay & boost")
+        hint = QLabel("Live @velo_eq + @velo_norm · preserves delay & boost")
         hint.setObjectName("tinyMuted")
 
         self.reset_btn = QPushButton("Reset")
@@ -618,6 +645,23 @@ class AudioEqualizerPopup(OverlayPopup):
         self._card_layout.addLayout(footer)
 
         self.set_equalizer(initial or AudioEqualizer(), emit_signal=False)
+        self.set_normalize(self._normalize_enabled, emit_signal=False)
+
+    def set_normalize(self, enabled: bool, *, emit_signal: bool = False) -> None:
+        want = bool(enabled)
+        self._normalize_enabled = want
+        self.normalize_btn.blockSignals(True)
+        self.normalize_btn.setChecked(want)
+        self.normalize_btn.setText("Normalize: On" if want else "Normalize Audio")
+        self.normalize_btn.blockSignals(False)
+        if emit_signal:
+            self.normalize_toggled.emit(want)
+
+    def _on_normalize_toggled(self, checked: bool) -> None:
+        want = bool(checked)
+        self._normalize_enabled = want
+        self.normalize_btn.setText("Normalize: On" if want else "Normalize Audio")
+        self.normalize_toggled.emit(want)
 
     def current_equalizer(self) -> AudioEqualizer:
         return AudioEqualizer(

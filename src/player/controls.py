@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.config import find_media_tool, get_thumbs_dir
+from src.library.models import BookmarkRecord
 from src.player.mpv_widget import format_time
 from src.theme import ACCENT_BLUE, ACCENT_BLUE_LIGHT, TEXT_MUTED, TEXT_PRIMARY, WARNING_AMBER
 from src.win32_utils import ensure_overlay_zorder, subprocess_no_window_kwargs
@@ -434,8 +435,15 @@ class ThumbnailPreviewPopup(QWidget):
         self.time_label.setObjectName("thumbPreviewTime")
         self.time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
+        self.meta_label = QLabel("")
+        self.meta_label.setObjectName("tinyMuted")
+        self.meta_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.meta_label.setMaximumWidth(PREVIEW_IMAGE_W)
+        self.meta_label.setVisible(False)
+
         layout.addWidget(self.image_label)
         layout.addWidget(self.time_label)
+        layout.addWidget(self.meta_label)
         self.adjustSize()
 
     def set_owner_window(self, owner_window: QWidget | None) -> None:
@@ -448,6 +456,17 @@ class ThumbnailPreviewPopup(QWidget):
 
     def set_timestamp(self, text: str) -> None:
         self.time_label.setText(text)
+
+    def set_meta_text(self, text: str) -> None:
+        clean = str(text or "").strip()
+        if clean:
+            metrics = self.meta_label.fontMetrics()
+            elided = metrics.elidedText(clean, Qt.TextElideMode.ElideRight, PREVIEW_IMAGE_W)
+            self.meta_label.setText(elided)
+            self.meta_label.setVisible(True)
+        else:
+            self.meta_label.setText("")
+            self.meta_label.setVisible(False)
 
     def set_pixmap(self, pixmap: QPixmap | None, placeholder: str = "Loading preview…") -> None:
         if pixmap is not None and not pixmap.isNull():
@@ -606,6 +625,8 @@ class SeekSlider(QSlider):
         self._video_key: str = ""
         self._ab_a: float | None = None
         self._ab_b: float | None = None
+        self._chapters: list[dict] = []
+        self._bookmarks: list[BookmarkRecord] = []
         self._hovered = False
         self._active_bucket: int | None = None
         self._hover_x: float | None = None
@@ -644,6 +665,48 @@ class SeekSlider(QSlider):
         self._ab_a = a_sec
         self._ab_b = b_sec
         self.update()
+
+    def set_chapters(self, chapters: list[dict]) -> None:
+        self._chapters = [dict(ch) for ch in (chapters or [])]
+        self.update()
+
+    @property
+    def chapters(self) -> list[dict]:
+        return [dict(ch) for ch in self._chapters]
+
+    def set_bookmarks(self, bookmarks: list[BookmarkRecord]) -> None:
+        self._bookmarks = list(bookmarks or [])
+        self.update()
+
+    @property
+    def bookmarks(self) -> list[BookmarkRecord]:
+        return list(self._bookmarks)
+
+    def chapter_at_time(self, seconds: float) -> dict | None:
+        if not self._chapters:
+            return None
+        match: dict | None = None
+        for ch in self._chapters:
+            if float(ch.get("time", 0.0)) <= seconds + 0.05:
+                match = ch
+            else:
+                break
+        return match
+
+    def bookmark_near_x(self, local_x: float, tolerance_px: float = 8.0) -> BookmarkRecord | None:
+        if not self._bookmarks or self._duration <= 0.0:
+            return None
+        best: BookmarkRecord | None = None
+        best_dist = tolerance_px + 1.0
+        for bm in self._bookmarks:
+            bx = self._time_to_x(bm.position_ms / 1000.0)
+            if bx is None:
+                continue
+            dist = abs(bx - local_x)
+            if dist <= tolerance_px and dist < best_dist:
+                best = bm
+                best_dist = dist
+        return best
 
     def hide_preview(self) -> None:
         self._active_bucket = None
@@ -684,6 +747,21 @@ class SeekSlider(QSlider):
         self._hover_x = clamped_x
 
         self.preview_popup.set_timestamp(format_time(hover_sec))
+
+        meta_parts: list[str] = []
+        chapter = self.chapter_at_time(hover_sec)
+        if chapter is not None:
+            ch_title = str(chapter.get("title") or "").strip()
+            if ch_title:
+                meta_parts.append(ch_title)
+        near_bm = self.bookmark_near_x(clamped_x)
+        if near_bm is not None:
+            bm_label = near_bm.label.strip() or format_time(near_bm.position_ms / 1000.0)
+            meta_parts.append(f"★ {bm_label}")
+        meta_text = " · ".join(meta_parts)
+        self.preview_popup.set_meta_text(meta_text)
+        tip = f"{format_time(hover_sec)} — {meta_text}" if meta_text else format_time(hover_sec)
+        self.setToolTip(tip)
 
         if self._video_path and self._video_key:
             bucket = scrub_bucket_second(hover_sec, self._duration)
@@ -809,6 +887,36 @@ class SeekSlider(QSlider):
             played_rect = QRectF(pad, cy - track_h / 2.0, handle_x - pad, track_h)
             p.setBrush(QColor(ACCENT_BLUE_LIGHT))
             p.drawRoundedRect(played_rect, track_h / 2.0, track_h / 2.0)
+
+        # Subtle MKV chapter tick marks
+        if self._chapters and self._duration > 0.0:
+            ch_pen = QPen(QColor(255, 255, 255, 130), 1.0)
+            p.setPen(ch_pen)
+            for ch in self._chapters:
+                t_sec = float(ch.get("time", 0.0))
+                if t_sec <= 0.1 or t_sec >= self._duration - 0.1:
+                    continue
+                cx_tick = self._time_to_x(t_sec)
+                if cx_tick is not None:
+                    p.drawLine(int(round(cx_tick)), int(cy - 5), int(round(cx_tick)), int(cy + 5))
+
+        # Per-video scene bookmark pins (teal/cyan diamond dots)
+        if self._bookmarks and self._duration > 0.0:
+            bm_color = QColor("#2CE6C5")
+            bm_outline = QColor("#0E2A26")
+            p.setPen(QPen(bm_outline, 1.0))
+            p.setBrush(bm_color)
+            for bm in self._bookmarks:
+                bx = self._time_to_x(bm.position_ms / 1000.0)
+                if bx is None:
+                    continue
+                pin = QPolygonF([
+                    QPointF(bx, cy - 8.5),
+                    QPointF(bx + 3.2, cy - 5.2),
+                    QPointF(bx, cy - 1.9),
+                    QPointF(bx - 3.2, cy - 5.2),
+                ])
+                p.drawPolygon(pin)
 
         # A-B repeat range highlight & marker pins
         ax = self._time_to_x(self._ab_a) if self._ab_a is not None else None

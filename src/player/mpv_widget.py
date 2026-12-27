@@ -15,6 +15,8 @@ from PySide6.QtWidgets import QWidget
 from src.config import register_bin_directory
 from src.player.adjustments import (
     EQ_FILTER_LABEL,
+    NORM_FILTER_ENTRY,
+    NORM_FILTER_LABEL,
     AudioEqualizer,
     VideoAdjustments,
 )
@@ -191,6 +193,98 @@ def _normalize_ab_point(value: Any) -> float | None:
         return None
 
 
+# ISO 639-1 / 639-2 language equivalence groups for matching track languages across files
+_LANG_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"en", "eng", "english"}),
+    frozenset({"ja", "jpn", "jp", "japanese"}),
+    frozenset({"es", "spa", "spanish"}),
+    frozenset({"fr", "fra", "fre", "french"}),
+    frozenset({"de", "deu", "ger", "german"}),
+    frozenset({"it", "ita", "italian"}),
+    frozenset({"pt", "por", "portuguese"}),
+    frozenset({"ru", "rus", "russian"}),
+    frozenset({"zh", "zho", "chi", "chinese"}),
+    frozenset({"ko", "kor", "korean"}),
+    frozenset({"ar", "ara", "arabic"}),
+    frozenset({"hi", "hin", "hindi"}),
+    frozenset({"nl", "nld", "dut", "dutch"}),
+    frozenset({"pl", "pol", "polish"}),
+    frozenset({"tr", "tur", "turkish"}),
+    frozenset({"sv", "swe", "swedish"}),
+    frozenset({"no", "nor", "nob", "nno", "norwegian"}),
+    frozenset({"da", "dan", "danish"}),
+    frozenset({"fi", "fin", "finnish"}),
+    frozenset({"uk", "ukr", "ukrainian"}),
+    frozenset({"cs", "ces", "cze", "czech"}),
+    frozenset({"el", "ell", "gre", "greek"}),
+    frozenset({"he", "heb", "hebrew"}),
+    frozenset({"th", "tha", "thai"}),
+    frozenset({"vi", "vie", "vietnamese"}),
+    frozenset({"id", "ind", "indonesian"}),
+    frozenset({"ro", "ron", "rum", "romanian"}),
+    frozenset({"hu", "hun", "hungarian"}),
+)
+_LANG_TO_GROUP: dict[str, frozenset[str]] = {
+    code: grp for grp in _LANG_ALIAS_GROUPS for code in grp
+}
+
+
+def find_matching_track_id(
+    tracks: list[dict[str, Any]], preferred_lang: str | None
+) -> int | None:
+    """Return the first track id whose language matches preferred_lang (with ISO aliases)."""
+    if not preferred_lang:
+        return None
+    target = str(preferred_lang).strip().lower()
+    if not target or target == "off":
+        return None
+    # Pass 1: exact normalized match on track['lang']
+    for track in tracks:
+        tid = track.get("id")
+        if tid is None:
+            continue
+        t_lang = str(track.get("lang") or "").strip().lower()
+        if t_lang and t_lang == target:
+            return int(tid)
+    # Pass 2: ISO 639-1/2 alias equivalence match
+    target_group = _LANG_TO_GROUP.get(target)
+    if target_group:
+        for track in tracks:
+            tid = track.get("id")
+            if tid is None:
+                continue
+            t_lang = str(track.get("lang") or "").strip().lower()
+            if t_lang and t_lang in target_group:
+                return int(tid)
+    return None
+
+
+def _normalize_chapter_list(raw: Any) -> list[dict[str, Any]]:
+    chapters: list[dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return chapters
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        try:
+            t_sec = max(0.0, float(item.get("time") or 0.0))
+        except (TypeError, ValueError):
+            t_sec = 0.0
+        title = str(item.get("title") or "").strip()
+        if not title:
+            title = f"Chapter {idx + 1}"
+        chapters.append({"title": title, "time": t_sec})
+    return chapters
+
+
+def _safe_mpv_get(player: Any, attr: str, default: Any = None) -> Any:
+    try:
+        val = getattr(player, attr)
+        return default if val is None else val
+    except Exception:
+        return default
+
+
 # Debounce single left-click so double-click fullscreen never triggers an OSD toggle
 SINGLE_CLICK_DEBOUNCE_MS = 220
 
@@ -362,6 +456,12 @@ class MpvController(QObject):
     subtitle_style_changed = Signal(object)  # SubtitleStyle
     video_adjustments_changed = Signal(object)  # VideoAdjustments
     audio_equalizer_changed = Signal(object)  # AudioEqualizer
+    audio_normalize_changed = Signal(bool)
+    chapters_changed = Signal(list)  # list[{"title": str, "time": float}]
+    chapter_index_changed = Signal(int)
+    user_audio_lang_changed = Signal(str)  # normalized lang code or ""
+    user_sub_lang_changed = Signal(str)  # normalized lang code or "off"
+    user_speed_changed = Signal(float)  # non-temporary user speed change
     media_title_changed = Signal(str)
     file_loaded = Signal()
     stopped = Signal()
@@ -370,6 +470,7 @@ class MpvController(QObject):
     error_occurred = Signal(str)
     _crop_reapply_requested = Signal()
     _auto_subs_requested = Signal(str)
+    _folder_prefs_apply_requested = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -409,10 +510,19 @@ class MpvController(QObject):
         self._sub_style = SubtitleStyle()
         self._video_adjustments = VideoAdjustments()
         self._audio_equalizer = AudioEqualizer()
+        self._audio_normalize = False
+        self._chapters: list[dict[str, Any]] = []
+        self._current_chapter = -1
+        self._pending_audio_lang: str | None = None
+        self._pending_sub_lang: str | None = None
+        self._pending_folder_speed: float | None = None
         self._pending_subs_for_path: str | None = None
         self._pending_external_subs: list[Path] = []
         self._crop_reapply_requested.connect(self._apply_crop_geometry, Qt.ConnectionType.QueuedConnection)
         self._auto_subs_requested.connect(self._apply_pending_external_subs, Qt.ConnectionType.QueuedConnection)
+        self._folder_prefs_apply_requested.connect(
+            self._apply_pending_folder_track_prefs, Qt.ConnectionType.QueuedConnection
+        )
 
     @property
     def is_initialized(self) -> bool:
@@ -510,6 +620,18 @@ class MpvController(QObject):
     def audio_equalizer(self) -> AudioEqualizer:
         return self._audio_equalizer.normalized()
 
+    @property
+    def audio_normalize(self) -> bool:
+        return self._audio_normalize
+
+    @property
+    def chapters(self) -> list[dict[str, Any]]:
+        return [dict(ch) for ch in self._chapters]
+
+    @property
+    def current_chapter(self) -> int:
+        return self._current_chapter
+
     def configure_defaults(
         self,
         hwdec_enabled: bool = True,
@@ -517,10 +639,12 @@ class MpvController(QObject):
         subtitle_style: SubtitleStyle | None = None,
         video_adjustments: VideoAdjustments | None = None,
         audio_equalizer: AudioEqualizer | None = None,
+        audio_normalize: bool = False,
     ) -> None:
-        """Set initial decoding, volume, subtitle, video picture, and EQ defaults."""
+        """Set initial decoding, volume, subtitle, video picture, EQ, and normalization defaults."""
         self._hwdec_enabled = bool(hwdec_enabled)
         self._last_volume = max(0.0, min(200.0, float(volume)))
+        self._audio_normalize = bool(audio_normalize)
         if subtitle_style is not None:
             self._sub_style = subtitle_style.normalized()
         if video_adjustments is not None:
@@ -533,6 +657,7 @@ class MpvController(QObject):
             self.apply_subtitle_style(self._sub_style, show_osd=False)
             self.set_video_adjustments(self._video_adjustments, show_osd=False)
             self.set_audio_equalizer(self._audio_equalizer, show_osd=False)
+            self.set_audio_normalize(self._audio_normalize, show_osd=False)
 
     def initialize(self, wid: int) -> None:
         """Create and bind the libmpv instance to the target HWND."""
@@ -582,6 +707,7 @@ class MpvController(QObject):
         self.apply_subtitle_style(self._sub_style, show_osd=False)
         self.set_video_adjustments(self._video_adjustments, show_osd=False)
         self.set_audio_equalizer(self._audio_equalizer, show_osd=False)
+        self.set_audio_normalize(self._audio_normalize, show_osd=False)
         self._setup_observers()
         log.info("libmpv initialized with wid=%s hwdec=%s vol=%.0f", wid, hwdec_mode, self._last_volume)
 
@@ -662,6 +788,8 @@ class MpvController(QObject):
             self._audio_tracks = audio
             self._sub_tracks = subs
             self.tracks_changed.emit(audio, subs)
+            if not self._loading and (self._pending_audio_lang or self._pending_sub_lang):
+                self._folder_prefs_apply_requested.emit()
 
         @p.property_observer("aid")
         def _on_aid(_name: str, value: Any) -> None:
@@ -683,6 +811,27 @@ class MpvController(QObject):
                 return
             self._active_secondary_sid = _normalize_track_id(value)
             self.tracks_changed.emit(list(self._audio_tracks), list(self._sub_tracks))
+
+        @p.property_observer("chapter-list")
+        def _on_chapter_list(_name: str, value: list[dict[str, Any]] | None) -> None:
+            if self._shutting_down:
+                return
+            self._chapters = _normalize_chapter_list(value)
+            self.chapters_changed.emit([dict(ch) for ch in self._chapters])
+
+        @p.property_observer("chapter")
+        def _on_chapter(_name: str, value: Any) -> None:
+            if self._shutting_down:
+                return
+            if value is None or isinstance(value, bool):
+                idx = -1
+            else:
+                try:
+                    idx = int(value)
+                except (TypeError, ValueError):
+                    idx = -1
+            self._current_chapter = idx
+            self.chapter_index_changed.emit(idx)
 
         @p.property_observer("video-params")
         def _on_video_params(_name: str, value: dict[str, Any] | None) -> None:
@@ -721,6 +870,8 @@ class MpvController(QObject):
             self._loading = False
             if self._current_path:
                 self._auto_subs_requested.emit(self._current_path)
+            if self._pending_audio_lang or self._pending_sub_lang:
+                self._folder_prefs_apply_requested.emit()
             self.file_loaded.emit()
 
     # ------------------------------------------------------------------
@@ -732,6 +883,9 @@ class MpvController(QObject):
         start_seconds: float | None = None,
         audio_delay_ms: int = 0,
         sub_delay_ms: int = 0,
+        pref_audio_lang: str | None = None,
+        pref_sub_lang: str | None = None,
+        pref_speed: float | None = None,
     ) -> None:
         if self._mpv is None:
             return
@@ -748,9 +902,16 @@ class MpvController(QObject):
         self._active_aid = None
         self._active_sid = None
         self._active_secondary_sid = None
+        self._chapters = []
+        self._current_chapter = -1
+        self._pending_audio_lang = str(pref_audio_lang).strip().lower() if pref_audio_lang else None
+        self._pending_sub_lang = str(pref_sub_lang).strip().lower() if pref_sub_lang else None
+        self._pending_folder_speed = float(pref_speed) if pref_speed is not None else None
         self._pending_subs_for_path = file_path
         self._pending_external_subs = discover_matching_subtitles(file_path)
         self.clear_ab_loop(show_osd=False)
+        self.chapters_changed.emit([])
+        self.chapter_index_changed.emit(-1)
 
         try:
             if start_seconds is not None and start_seconds > 0.5:
@@ -769,6 +930,13 @@ class MpvController(QObject):
             self._mpv.loop_file = "inf" if self._loop_mode == LOOP_SINGLE else "no"
             self.set_audio_delay_ms(audio_delay_ms, show_osd=False, emit_signal=False)
             self.set_sub_delay_ms(sub_delay_ms, show_osd=False, emit_signal=False)
+            if self._pending_folder_speed is not None:
+                self.set_speed(
+                    self._pending_folder_speed,
+                    show_osd=False,
+                    user_initiated=False,
+                    temporary=False,
+                )
             # Clear crop momentarily until new video's dimensions arrive
             if self._crop_mode != CROP_RATIOS[0][0]:
                 self._mpv.video_crop = ""
@@ -797,8 +965,15 @@ class MpvController(QObject):
             self._active_aid = None
             self._active_sid = None
             self._active_secondary_sid = None
+            self._chapters = []
+            self._current_chapter = -1
+            self._pending_audio_lang = None
+            self._pending_sub_lang = None
+            self._pending_folder_speed = None
             self._pending_subs_for_path = None
             self._pending_external_subs = []
+            self.chapters_changed.emit([])
+            self.chapter_index_changed.emit(-1)
             self.tracks_changed.emit([], [])
             self.stopped.emit()
         except Exception:
@@ -912,9 +1087,63 @@ class MpvController(QObject):
             pass
 
     # ------------------------------------------------------------------
+    # Chapters (MKV / Embedded Chapter Markers)
+    # ------------------------------------------------------------------
+    def seek_chapter(self, index: int, show_osd: bool = True) -> bool:
+        if self._mpv is None or not self._chapters:
+            return False
+        clamped = max(0, min(len(self._chapters) - 1, int(index)))
+        try:
+            self._mpv.chapter = clamped
+            self._current_chapter = clamped
+            self.chapter_index_changed.emit(clamped)
+            if show_osd:
+                title = str(self._chapters[clamped].get("title") or f"Chapter {clamped + 1}")
+                self.show_osd(f"Chapter {clamped + 1}/{len(self._chapters)}: {title}", 1200)
+            return True
+        except Exception as exc:
+            log.warning("Failed to seek chapter %d: %s", clamped, exc)
+            return False
+
+    def prev_chapter(self) -> bool:
+        if not self._chapters:
+            return False
+        if self._current_chapter > 0:
+            target = self._current_chapter - 1
+        else:
+            target = 0
+        return self.seek_chapter(target)
+
+    def next_chapter(self) -> bool:
+        if not self._chapters:
+            return False
+        if self._current_chapter + 1 < len(self._chapters):
+            target = self._current_chapter + 1
+            return self.seek_chapter(target)
+        return False
+
+    def chapter_at_time(self, seconds: float) -> dict[str, Any] | None:
+        if not self._chapters:
+            return None
+        match: dict[str, Any] | None = None
+        for ch in self._chapters:
+            if float(ch.get("time", 0.0)) <= seconds + 0.05:
+                match = ch
+            else:
+                break
+        return match
+
+    # ------------------------------------------------------------------
     # Playback Speed (0.25x – 4.0x with pitch correction)
     # ------------------------------------------------------------------
-    def set_speed(self, speed: float) -> None:
+    def set_speed(
+        self,
+        speed: float,
+        *,
+        show_osd: bool = True,
+        user_initiated: bool = True,
+        temporary: bool = False,
+    ) -> None:
         if self._mpv is None:
             return
         try:
@@ -922,7 +1151,10 @@ class MpvController(QObject):
             self._mpv.audio_pitch_correction = True
             self._mpv.speed = clamped
             self._last_speed = clamped
-            self.show_osd(f"Speed: {format_speed(clamped)}", 900)
+            if show_osd:
+                self.show_osd(f"Speed: {format_speed(clamped)}", 900)
+            if user_initiated and not temporary:
+                self.user_speed_changed.emit(clamped)
         except Exception:
             pass
 
@@ -1092,18 +1324,27 @@ class MpvController(QObject):
     # ------------------------------------------------------------------
     # Multi-Track Audio & Sync Delay
     # ------------------------------------------------------------------
-    def set_audio_track(self, track_id: int | None) -> None:
+    def set_audio_track(
+        self, track_id: int | None, *, user_initiated: bool = True, show_osd: bool = True
+    ) -> None:
         if self._mpv is None:
             return
         try:
             self._mpv.aid = "no" if track_id is None else int(track_id)
             self._active_aid = track_id
             if track_id is None:
-                self.show_osd("Audio: Disabled", 1100)
+                if show_osd:
+                    self.show_osd("Audio: Disabled", 1100)
             else:
                 match = next((t for t in self._audio_tracks if t.get("id") == track_id), None)
-                label = format_track_label(match) if match else f"Track {track_id}"
-                self.show_osd(f"Audio: {label}", 1400)
+                if show_osd:
+                    label = format_track_label(match) if match else f"Track {track_id}"
+                    self.show_osd(f"Audio: {label}", 1400)
+                if user_initiated and match is not None:
+                    self._pending_audio_lang = None
+                    lang = str(match.get("lang") or "").strip().lower()
+                    if lang:
+                        self.user_audio_lang_changed.emit(lang)
         except Exception as exc:
             log.warning("Failed to set audio track %s: %s", track_id, exc)
 
@@ -1142,7 +1383,9 @@ class MpvController(QObject):
     # ------------------------------------------------------------------
     # Subtitle Track Cycling & Sync Delay (V, Shift+V, G, H)
     # ------------------------------------------------------------------
-    def set_sub_track(self, track_id: int | None) -> None:
+    def set_sub_track(
+        self, track_id: int | None, *, user_initiated: bool = True, show_osd: bool = True
+    ) -> None:
         if self._mpv is None:
             return
         try:
@@ -1153,11 +1396,21 @@ class MpvController(QObject):
             self._mpv.sid = "no" if track_id is None else int(track_id)
             self._active_sid = track_id
             if track_id is None:
-                self.show_osd("Subtitle: Off", 1100)
+                if show_osd:
+                    self.show_osd("Subtitle: Off", 1100)
+                if user_initiated:
+                    self._pending_sub_lang = None
+                    self.user_sub_lang_changed.emit("off")
             else:
                 match = next((t for t in self._sub_tracks if t.get("id") == track_id), None)
-                label = format_track_label(match) if match else f"Track {track_id}"
-                self.show_osd(f"Subtitle: {label}", 1400)
+                if show_osd:
+                    label = format_track_label(match) if match else f"Track {track_id}"
+                    self.show_osd(f"Subtitle: {label}", 1400)
+                if user_initiated and match is not None:
+                    self._pending_sub_lang = None
+                    lang = str(match.get("lang") or "").strip().lower()
+                    if lang:
+                        self.user_sub_lang_changed.emit(lang)
         except Exception as exc:
             log.warning("Failed to set subtitle track %s: %s", track_id, exc)
 
@@ -1249,6 +1502,27 @@ class MpvController(QObject):
             self.show_osd(f"Subtitle auto-loaded: {pending[0].name}", 1600)
         elif loaded_count > 1:
             self.show_osd(f"Auto-loaded {loaded_count} external subtitles", 1600)
+        if self._pending_sub_lang or self._pending_audio_lang:
+            self._folder_prefs_apply_requested.emit()
+
+    def _apply_pending_folder_track_prefs(self) -> None:
+        """Apply saved per-folder audio/subtitle language preferences after file & track load."""
+        if self._shutting_down or self._mpv is None:
+            return
+        if self._pending_audio_lang:
+            aid = find_matching_track_id(self._audio_tracks, self._pending_audio_lang)
+            if aid is not None:
+                self.set_audio_track(aid, user_initiated=False, show_osd=False)
+                self._pending_audio_lang = None
+        if self._pending_sub_lang:
+            if self._pending_sub_lang == "off":
+                self.set_sub_track(None, user_initiated=False, show_osd=False)
+                self._pending_sub_lang = None
+            else:
+                sid = find_matching_track_id(self._sub_tracks, self._pending_sub_lang)
+                if sid is not None:
+                    self.set_sub_track(sid, user_initiated=False, show_osd=False)
+                    self._pending_sub_lang = None
 
     def add_external_subtitle(
         self,
@@ -1374,6 +1648,35 @@ class MpvController(QObject):
         self.set_audio_equalizer(AudioEqualizer(), show_osd=show_osd)
 
     # ------------------------------------------------------------------
+    # Dialogue / Loudness Normalization (labeled @velo_norm dynaudnorm filter)
+    # ------------------------------------------------------------------
+    def set_audio_normalize(self, enabled: bool, show_osd: bool = False) -> None:
+        """Toggle `@velo_norm:lavfi=[dynaudnorm=f=150:g=15]` without disturbing @velo_eq / @mx_eq."""
+        want = bool(enabled)
+        self._audio_normalize = want
+        if self._mpv is not None:
+            try:
+                existing_af = list(self._mpv.af or [])
+                has_norm = any(
+                    isinstance(item, dict) and item.get("label") == NORM_FILTER_LABEL
+                    for item in existing_af
+                )
+                if want:
+                    if not has_norm:
+                        # Append after any @velo_eq / @mx_eq filter so EQ runs first.
+                        self._mpv.command("af", "add", NORM_FILTER_ENTRY)
+                else:
+                    if has_norm:
+                        self._mpv.command("af", "remove", f"@{NORM_FILTER_LABEL}")
+                if show_osd:
+                    self.show_osd(
+                        "Normalize Audio: On" if want else "Normalize Audio: Off", 1100
+                    )
+            except Exception as exc:
+                log.warning("Failed to toggle audio normalization (%s): %s", want, exc)
+        self.audio_normalize_changed.emit(want)
+
+    # ------------------------------------------------------------------
     # Hardware / Software Decoding
     # ------------------------------------------------------------------
     def set_hwdec(self, enabled: bool, show_osd: bool = True) -> None:
@@ -1461,6 +1764,9 @@ class MpvController(QObject):
                 "eq_enabled": self._audio_equalizer.enabled,
                 "eq_preset": self._audio_equalizer.preset_name,
                 "eq_gains": list(self._audio_equalizer.gains),
+                "audio_normalize": self._audio_normalize,
+                "chapters": [dict(ch) for ch in self._chapters],
+                "chapter": self._current_chapter,
                 "af": list(self._mpv.af or []),
                 "video_codec": str(self._mpv.video_codec or ""),
                 "width": int(self._mpv.width or 0),
@@ -1468,6 +1774,89 @@ class MpvController(QObject):
             }
         except Exception as exc:
             return {"initialized": True, "error": str(exc)}
+
+    def get_stats_snapshot(self) -> dict[str, Any]:
+        """Collect lightweight telemetry for the Stats for Nerds overlay (~2 Hz)."""
+        if self._mpv is None:
+            return {"initialized": False}
+        p = self._mpv
+        vparams = _safe_mpv_get(p, "video_params", {})
+        if not isinstance(vparams, dict):
+            vparams = {}
+        aparams = _safe_mpv_get(p, "audio_params", {})
+        if not isinstance(aparams, dict):
+            aparams = {}
+        af_raw = _safe_mpv_get(p, "af", [])
+        af_labels: list[str] = []
+        if isinstance(af_raw, list):
+            for item in af_raw:
+                if isinstance(item, dict):
+                    lbl = str(item.get("label") or "").strip()
+                    name = str(item.get("name") or "").strip()
+                    if lbl:
+                        af_labels.append(f"@{lbl}")
+                    elif name:
+                        af_labels.append(name)
+
+        width = int(vparams.get("w") or _safe_mpv_get(p, "width", 0) or 0)
+        height = int(vparams.get("h") or _safe_mpv_get(p, "height", 0) or 0)
+        fps = float(
+            _safe_mpv_get(p, "estimated_vf_fps", 0.0)
+            or _safe_mpv_get(p, "container_fps", 0.0)
+            or 0.0
+        )
+        bitrate = float(_safe_mpv_get(p, "video_bitrate", 0.0) or 0.0)
+        dropped_vo = int(_safe_mpv_get(p, "frame_drop_count", 0) or 0)
+        dropped_dec = int(_safe_mpv_get(p, "decoder_frame_drop_count", 0) or 0)
+        hwdec_cur = str(_safe_mpv_get(p, "hwdec_current", "") or "") or "no"
+        pix_fmt = str(vparams.get("pixelformat") or "")
+        primaries = str(vparams.get("primaries") or "")
+        gamma = str(vparams.get("gamma") or "")
+        sig_peak = float(vparams.get("sig-peak") or 0.0)
+        gamma_lc = gamma.lower()
+        if "pq" in gamma_lc or "2084" in gamma_lc:
+            hdr_status = "HDR10 (PQ)"
+        elif "hlg" in gamma_lc:
+            hdr_status = "HLG"
+        elif sig_peak > 1.05:
+            hdr_status = f"HDR (peak {sig_peak:.1f})"
+        elif gamma:
+            hdr_status = "SDR"
+        else:
+            hdr_status = "—"
+
+        audio_codec = str(
+            _safe_mpv_get(p, "audio_codec_name", "")
+            or _safe_mpv_get(p, "audio_codec", "")
+            or ""
+        )
+        audio_channels = str(
+            aparams.get("hr-channels")
+            or aparams.get("channels")
+            or (f"{aparams.get('channel-count')}ch" if aparams.get("channel-count") else "")
+            or ""
+        )
+        sample_rate = int(aparams.get("samplerate") or 0)
+
+        return {
+            "initialized": True,
+            "video_codec": str(_safe_mpv_get(p, "video_codec_name", "") or _safe_mpv_get(p, "video_codec", "") or "—"),
+            "width": width,
+            "height": height,
+            "fps": fps,
+            "video_bitrate": bitrate,
+            "dropped_frames": dropped_vo,
+            "decoder_dropped_frames": dropped_dec,
+            "hwdec_current": hwdec_cur,
+            "pixel_format": pix_fmt or "—",
+            "color_space": primaries or "—",
+            "gamma": gamma or "—",
+            "hdr_status": hdr_status,
+            "audio_codec": audio_codec or "—",
+            "audio_channels": audio_channels or "—",
+            "sample_rate": sample_rate,
+            "audio_filters": af_labels,
+        }
 
     def show_osd(self, text: str, duration_ms: int = 1200) -> None:
         if self._mpv is None:

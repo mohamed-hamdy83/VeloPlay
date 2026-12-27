@@ -12,8 +12,14 @@ log = logging.getLogger(__name__)
 # Setting keys in SQLite `settings` table
 VIDEO_ADJUSTMENTS_SETTING_KEY = "video_adjustments"
 AUDIO_EQ_SETTING_KEY = "audio_equalizer"
+AUDIO_NORM_SETTING_KEY = "audio_normalize_enabled"
 BACKGROUND_AUDIO_SETTING_KEY = "background_audio_enabled"
 AUTO_PIP_ON_MINIMIZE_SETTING_KEY = "auto_pip_on_minimize"
+
+# Audio normalization filter (coexists with @velo_eq / @mx_eq without overwriting them)
+NORM_FILTER_LABEL = "velo_norm"
+NORM_FILTER_SPEC = "lavfi=[dynaudnorm=f=150:g=15]"
+NORM_FILTER_ENTRY = f"@{NORM_FILTER_LABEL}:{NORM_FILTER_SPEC}"
 
 # Video adjustment bounds (matching libmpv brightness/contrast/saturation/gamma)
 VIDEO_ADJ_MIN = -100
@@ -272,3 +278,13 @@ def load_audio_equalizer(db: Any) -> AudioEqualizer:
 def save_audio_equalizer(db: Any, equalizer: AudioEqualizer) -> None:
     """Persist AudioEqualizer to the SQLite settings table (main thread)."""
     db.set_setting(AUDIO_EQ_SETTING_KEY, json.dumps(equalizer.normalized().to_dict()))
+
+
+def load_audio_normalize(db: Any) -> bool:
+    """Load persisted dialogue/loudness normalization toggle from SQLite settings."""
+    return db.get_setting(AUDIO_NORM_SETTING_KEY, "0") != "0"
+
+
+def save_audio_normalize(db: Any, enabled: bool) -> None:
+    """Persist dialogue/loudness normalization toggle to SQLite settings (main thread)."""
+    db.set_setting(AUDIO_NORM_SETTING_KEY, "1" if enabled else "0")

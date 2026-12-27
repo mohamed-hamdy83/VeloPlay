@@ -10,6 +10,9 @@ from src.config import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS
 
 WATCHED_THRESHOLD = 0.90
 CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY = "continue_watching_group_by_folder"
+SKIP_INTRO_SECONDS_SETTING_KEY = "skip_intro_seconds"
+DEFAULT_SKIP_INTRO_SECONDS = 85
+REMEMBER_FOLDER_PREFS_SETTING_KEY = "remember_folder_playback_prefs"
 
 _KNOWN_MEDIA_EXTS = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
 _SPACE_RE = re.compile(r"\s+")
@@ -580,6 +583,15 @@ class RootFolderRecord:
 
 
 @dataclass(slots=True)
+class BookmarkRecord:
+    id: int
+    video_id: int
+    position_ms: int
+    label: str = ""
+    created_at: int = 0
+
+
+@dataclass(slots=True)
 class FolderRecord:
     id: int
     path: str
@@ -588,6 +600,9 @@ class FolderRecord:
     is_pinned: bool = False
     last_played_video_id: int | None = None
     last_played_at: int | None = None
+    pref_audio_lang: str | None = None
+    pref_sub_lang: str | None = None
+    pref_speed: float | None = None
     # Aggregated fields populated by queries
     video_count: int = 0
     watched_count: int = 0

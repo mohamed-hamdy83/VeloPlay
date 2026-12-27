@@ -30,7 +30,13 @@ from PySide6.QtWidgets import (
 
 from src.config import get_app_icon_path
 from src.database.db import LibraryDatabase
-from src.library.models import CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY, format_display_folder_name
+from src.library.models import (
+    CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY,
+    DEFAULT_SKIP_INTRO_SECONDS,
+    REMEMBER_FOLDER_PREFS_SETTING_KEY,
+    SKIP_INTRO_SECONDS_SETTING_KEY,
+    format_display_folder_name,
+)
 from src.player.adjustments import (
     AUTO_PIP_ON_MINIMIZE_SETTING_KEY,
     BACKGROUND_AUDIO_SETTING_KEY,
@@ -165,6 +171,36 @@ class SettingsDialog(QDialog):
             self._db.get_setting(CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY, "1") != "0"
         )
         pb_layout.addWidget(self.cw_group_by_folder_cb)
+
+        self.remember_folder_prefs_cb = QCheckBox(
+            "Remember audio language, subtitle language, and speed per folder"
+        )
+        self.remember_folder_prefs_cb.setChecked(
+            self._db.get_setting(REMEMBER_FOLDER_PREFS_SETTING_KEY, "1") != "0"
+        )
+        pb_layout.addWidget(self.remember_folder_prefs_cb)
+
+        skip_row = QHBoxLayout()
+        skip_row.setContentsMargins(0, 4, 0, 0)
+        skip_row.setSpacing(8)
+        skip_lbl = QLabel("Skip Intro jump duration (Tab):")
+        skip_lbl.setObjectName("mutedLabel")
+        self.skip_intro_spin = QSpinBox()
+        self.skip_intro_spin.setRange(5, 600)
+        self.skip_intro_spin.setSuffix(" s")
+        try:
+            saved_skip = int(
+                self._db.get_setting(
+                    SKIP_INTRO_SECONDS_SETTING_KEY, str(DEFAULT_SKIP_INTRO_SECONDS)
+                )
+            )
+        except ValueError:
+            saved_skip = DEFAULT_SKIP_INTRO_SECONDS
+        self.skip_intro_spin.setValue(max(5, min(600, saved_skip)))
+        skip_row.addWidget(skip_lbl)
+        skip_row.addWidget(self.skip_intro_spin)
+        skip_row.addStretch(1)
+        pb_layout.addLayout(skip_row)
         layout.addWidget(pb_card)
 
         # Hidden Folders card (Feature 8)
@@ -337,6 +373,14 @@ class SettingsDialog(QDialog):
         self._db.set_setting(
             CONTINUE_WATCHING_GROUP_BY_FOLDER_KEY,
             "1" if self.cw_group_by_folder_cb.isChecked() else "0",
+        )
+        self._db.set_setting(
+            REMEMBER_FOLDER_PREFS_SETTING_KEY,
+            "1" if self.remember_folder_prefs_cb.isChecked() else "0",
+        )
+        self._db.set_setting(
+            SKIP_INTRO_SECONDS_SETTING_KEY,
+            str(int(self.skip_intro_spin.value())),
         )
         self._db.set_setting("opensubtitles_api_key", self.api_key_input.text().strip())
         langs = self.langs_input.text().strip().lower() or "en"
