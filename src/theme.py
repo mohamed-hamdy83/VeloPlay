@@ -642,6 +642,12 @@ QPushButton#overlayIconBtn:hover {{
     border-color: {ACCENT_BLUE_LIGHT};
 }}
 
+QPushButton#overlayIconBtn:checked, QPushButton#overlayIconBtn[activeState="true"] {{
+    background-color: rgba(0, 120, 212, 0.85);
+    border-color: {ACCENT_BLUE_LIGHT};
+    color: #FFFFFF;
+}}
+
 QPushButton#overlayIconBtn:disabled {{
     color: {TEXT_MUTED};
     background-color: rgba(24, 27, 33, 95);

@@ -219,7 +219,6 @@ def test_chapter_only_skip_pill_and_generic_video_no_pill(
 
         vid = win.db.register_external_video(str(video))
         assert vid is not None
-        win.db.set_folder_skip_seconds(vid.folder_id, 42)
         win.play_file(str(video), start_seconds=0.0)
         _wait_until(qtbot, lambda: pv.controller.duration >= 5.0)
         pill = pv._skip_intro_pill
@@ -263,11 +262,11 @@ def test_chapter_only_skip_pill_and_generic_video_no_pill(
         pv.controller.seek_relative = lambda s: rel_calls.append(float(s))
         pv.controller.seek_absolute = lambda s, exact=False: abs_calls.append((float(s), bool(exact)))
         try:
-            # Outside chapter window: pill hidden, silent Tab fallback works
+            # Outside chapter window: pill hidden, Tab does NOT jump (fallback removed)
             pv._update_skip_intro_pill(5.0)
             assert not pv.skip_intro_pill_visible
             _send_key(pv.surface, QEvent.Type.KeyPress, Qt.Key.Key_Tab)
-            assert rel_calls == [42.0]
+            assert rel_calls == []
             assert abs_calls == []
 
             # Inside Opening Theme: Skip Intro pill visible, Tab jumps to 30.0s
@@ -298,15 +297,15 @@ def test_chapter_only_skip_pill_and_generic_video_no_pill(
             win.show_library_view()
             assert not pv.skip_intro_pill_visible
 
-            # Chapters dropdown anchors cleanly below top-bar ⋮ button
+            # Chapters dropdown anchors cleanly below top-bar Chapters button
             win.show_player_view()
             pv.show_overlays()
             qtbot.wait(30)
             menu = QMenu(win)
             menu.addAction("00:00 — Cold Open")
             menu.addAction("00:10 — Opening Theme")
-            anchor = pv._compute_menu_below_pos(pv._top_more_btn, menu)
-            btn_bottom_y = pv._top_more_btn.mapToGlobal(QPoint(0, pv._top_more_btn.height())).y()
+            anchor = pv._compute_menu_below_pos(pv._chapters_btn, menu)
+            btn_bottom_y = pv._chapters_btn.mapToGlobal(QPoint(0, pv._chapters_btn.height())).y()
             assert anchor.y() >= btn_bottom_y
         finally:
             pv.controller.seek_relative = orig_rel

@@ -14,15 +14,19 @@ DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_CAPTION_COLOR = 35
 DWMWA_BORDER_COLOR = 34
 
+GWL_STYLE = -16
 GWL_EXSTYLE = -20
 GWLP_HWNDPARENT = -8
+WS_THICKFRAME = 0x00040000
 WS_EX_TOPMOST = 0x00000008
 HWND_TOP = 0
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 SW_RESTORE = 9
 
 # Win32 SHFileOperationW constants for moving files/folders to the Recycle Bin
@@ -129,6 +133,150 @@ def ensure_overlay_zorder(
         )
     except Exception as exc:
         log.debug("Failed to sync overlay z-order: %s", exc)
+
+
+def ensure_frameless_thickframe(hwnd: int) -> None:
+    """Ensure WS_THICKFRAME is set for native OS resize without restoring visible chrome."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        user32.SetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        h = wintypes.HWND(int(hwnd))
+        style = int(user32.GetWindowLongW(h, GWL_STYLE))
+        if not (style & WS_THICKFRAME):
+            user32.SetWindowLongW(h, GWL_STYLE, style | WS_THICKFRAME)
+            user32.SetWindowPos(
+                h,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+    except Exception as exc:
+        log.debug("Failed to apply WS_THICKFRAME: %s", exc)
+
+
+def set_pip_window_ownership(pip_hwnd: int, owner_hwnd: int, *, topmost: bool) -> None:
+    """Configure PiP window GWLP_HWNDPARENT, topmost state, and WS_THICKFRAME safely."""
+    if sys.platform != "win32" or not pip_hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        set_long_ptr = (
+            user32.SetWindowLongPtrW
+            if hasattr(user32, "SetWindowLongPtrW")
+            else user32.SetWindowLongW
+        )
+        get_long_ptr = (
+            user32.GetWindowLongPtrW
+            if hasattr(user32, "GetWindowLongPtrW")
+            else user32.GetWindowLongW
+        )
+        get_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_long_ptr.restype = ctypes.c_void_p
+        set_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        set_long_ptr.restype = ctypes.c_void_p
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+
+        ph = wintypes.HWND(int(pip_hwnd))
+        target_owner = int(owner_hwnd) if owner_hwnd and not topmost else 0
+        current_owner = int(get_long_ptr(ph, GWLP_HWNDPARENT) or 0)
+        if current_owner != target_owner:
+            set_long_ptr(ph, GWLP_HWNDPARENT, ctypes.c_void_p(target_owner))
+
+        ensure_frameless_thickframe(pip_hwnd)
+        insert_after = HWND_TOPMOST if topmost else HWND_NOTOPMOST
+        user32.SetWindowPos(
+            ph,
+            wintypes.HWND(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    except Exception as exc:
+        log.debug("Failed to configure PiP ownership: %s", exc)
+
+
+def sync_child_hwnd_geometry(
+    child_hwnd: int,
+    parent_hwnd: int,
+    client_x: int,
+    client_y: int,
+    width_px: int,
+    height_px: int,
+) -> None:
+    """Synchronously position/resize a native child HWND inside parent_hwnd.
+
+    Used for MpvSurface when its non-native Qt ancestor (PlayerView) moves in
+    in-window Mini-PiP mode without changing MpvSurface's layout-local rect.
+    """
+    if sys.platform != "win32" or not child_hwnd or not parent_hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        ch = wintypes.HWND(int(child_hwnd))
+        ph = wintypes.HWND(int(parent_hwnd))
+        rect = wintypes.RECT()
+        if user32.GetWindowRect(ch, ctypes.byref(rect)):
+            pt = wintypes.POINT(rect.left, rect.top)
+            user32.ScreenToClient(ph, ctypes.byref(pt))
+            cur_w = rect.right - rect.left
+            cur_h = rect.bottom - rect.top
+            if (
+                pt.x == client_x
+                and pt.y == client_y
+                and cur_w == width_px
+                and cur_h == height_px
+            ):
+                return
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.SetWindowPos(
+            ch,
+            wintypes.HWND(HWND_TOP),
+            int(client_x),
+            int(client_y),
+            max(1, int(width_px)),
+            max(1, int(height_px)),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    except Exception as exc:
+        log.debug("Failed to sync child HWND geometry: %s", exc)
 
 
 def disable_child_hwnd_input(parent_hwnd: int) -> tuple[list[int], list[int]]:

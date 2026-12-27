@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,25 @@ register_bin_directory()
 
 log = logging.getLogger(__name__)
 
+# Winning embedded libmpv Windows rendering options from 1080p A/B resize benchmark:
+# - vo=gpu + d3d11-flip=yes + d3d11-sync-interval=1 (default) + hwdec=auto-safe (d3d11va):
+#   avg=2.24ms / max=3.79ms / drops=0 (d3d11-flip=no was 2.3x slower; dxinterop 13x slower;
+#   angle crashed with 0xC0000005; gpu-next tied at avg=2.30ms).
+# - keepaspect-window="no": prevents libmpv from fighting the host PiP window's WM_SIZING aspect lock.
+EMBEDDED_MPV_OPTIONS: dict[str, Any] = {
+    "vo": "gpu",
+    "keepaspect_window": "no",
+}
+
 # Video geometry presets
+# MX Player-style cycling view modes: (label, keepaspect, panscan, video_unscaled)
+VIEW_MODES: list[tuple[str, bool, float, bool]] = [
+    ("Fit to Screen", True, 0.0, False),
+    ("Stretch", False, 0.0, False),
+    ("Crop", True, 1.0, False),
+    ("100%", True, 0.0, True),
+]
+
 ASPECT_RATIOS: list[tuple[str, str]] = [
     ("Auto", "no"),
     ("16:9", "16:9"),
@@ -311,7 +330,7 @@ class MpvSurface(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
-        self.setMinimumSize(320, 180)
+        self.setMinimumSize(240, 135)
 
         palette = self.palette()
         palette.setColor(QPalette.ColorRole.Window, QColor("#000000"))
@@ -324,6 +343,8 @@ class MpvSurface(QWidget):
         self._single_click_timer.timeout.connect(self.clicked.emit)
 
         self._drag_enabled = False
+        self._use_system_move = False
+        self._resize_border_passthrough = False
         self._dragging = False
         self._drag_press_global: QPoint | None = None
         self._drag_last_global: QPoint | None = None
@@ -332,14 +353,69 @@ class MpvSurface(QWidget):
         # Let libmpv own rendering completely once embedded.
         return None
 
-    def set_drag_enabled(self, enabled: bool) -> None:
+    def set_drag_enabled(
+        self,
+        enabled: bool,
+        *,
+        system_move: bool = False,
+        resize_passthrough: bool = False,
+    ) -> None:
         self._drag_enabled = bool(enabled)
+        self._use_system_move = bool(enabled and system_move)
+        self._resize_border_passthrough = bool(enabled and resize_passthrough)
         self._dragging = False
         self._drag_press_global = None
         self._drag_last_global = None
         self.setCursor(
             Qt.CursorShape.OpenHandCursor if self._drag_enabled else Qt.CursorShape.ArrowCursor
         )
+
+    def nativeEvent(self, eventType, message):  # type: ignore[override]
+        if (
+            self._resize_border_passthrough
+            and sys.platform == "win32"
+            and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG")
+        ):
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                from src.player.pip_window import (
+                    HTCLIENT,
+                    HTTRANSPARENT,
+                    PIP_RESIZE_BORDER,
+                    WM_NCHITTEST,
+                    compute_nchittest_code,
+                )
+
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == WM_NCHITTEST:
+                    lp = int(msg.lParam)
+                    sx = ctypes.c_short(lp & 0xFFFF).value
+                    sy = ctypes.c_short((lp >> 16) & 0xFFFF).value
+                    user32 = ctypes.windll.user32
+                    pt = wintypes.POINT(sx, sy)
+                    crect = wintypes.RECT()
+                    hwnd = wintypes.HWND(int(self.winId()))
+                    if (
+                        user32.GetClientRect(hwnd, ctypes.byref(crect))
+                        and user32.ScreenToClient(hwnd, ctypes.byref(pt))
+                    ):
+                        dpr = float(self.devicePixelRatioF() or 1.0)
+                        border = max(6, int(round(PIP_RESIZE_BORDER * dpr)))
+                        code = compute_nchittest_code(
+                            pt.x,
+                            pt.y,
+                            crect.right - crect.left,
+                            crect.bottom - crect.top,
+                            border=border,
+                        )
+                        if code != HTCLIENT:
+                            # Pass outer border hits straight up to the parent PipWindow HWND.
+                            return True, HTTRANSPARENT
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
 
     def cancel_pending_click(self) -> None:
         self._single_click_timer.stop()
@@ -420,6 +496,16 @@ class MpvSurface(QWidget):
             if not self._dragging and (cur - self._drag_press_global).manhattanLength() >= 6:
                 self._dragging = True
                 self._single_click_timer.stop()
+                if self._use_system_move:
+                    win = self.window()
+                    handle = win.windowHandle() if win is not None else None
+                    if handle is not None and handle.startSystemMove():
+                        self._dragging = False
+                        self._drag_press_global = None
+                        self._drag_last_global = None
+                        self.setCursor(Qt.CursorShape.OpenHandCursor)
+                        event.accept()
+                        return
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
             if self._dragging:
                 dx = cur.x() - self._drag_last_global.x()
@@ -445,6 +531,7 @@ class MpvController(QObject):
     hwdec_enabled_changed = Signal(bool)
     hwdec_current_changed = Signal(str)
     aspect_changed = Signal(str)
+    view_mode_changed = Signal(str)
     crop_changed = Signal(str)
     zoom_changed = Signal(float)
     loop_mode_changed = Signal(str)
@@ -488,6 +575,7 @@ class MpvController(QObject):
 
         # Video geometry state
         self._aspect_mode = ASPECT_RATIOS[0][0]
+        self._view_mode = VIEW_MODES[0][0]
         self._crop_mode = CROP_RATIOS[0][0]
         self._zoom_factor = 1.0
         self._video_w = 0
@@ -562,8 +650,18 @@ class MpvController(QObject):
         return self._last_speed
 
     @property
+    def video_aspect_ratio(self) -> float:
+        from src.player.pip_window import compute_pip_aspect_ratio  # noqa: PLC0415
+
+        return compute_pip_aspect_ratio(self._video_w, self._video_h, self._video_par)
+
+    @property
     def aspect_mode(self) -> str:
         return self._aspect_mode
+
+    @property
+    def view_mode(self) -> str:
+        return self._view_mode
 
     @property
     def crop_mode(self) -> str:
@@ -684,7 +782,6 @@ class MpvController(QObject):
         hwdec_mode = "auto-safe" if self._hwdec_enabled else "no"
         player = mpv.MPV(
             wid=str(int(wid)),
-            vo="gpu",
             hwdec=hwdec_mode,
             keep_open="yes",
             osc=False,
@@ -703,6 +800,7 @@ class MpvController(QObject):
             secondary_sub_pos=0.0,
             log_handler=_mpv_log,
             loglevel="warn",
+            **EMBEDDED_MPV_OPTIONS,
         )
         self._mpv = player
         self.apply_subtitle_style(self._sub_style, show_osd=False)
@@ -1171,17 +1269,56 @@ class MpvController(QObject):
     # ------------------------------------------------------------------
     # Aspect Ratio / Crop / Zoom
     # ------------------------------------------------------------------
+    def set_view_mode(self, label: str, show_osd: bool = True) -> None:
+        """Apply one of the 4 MX Player-style core view modes to libmpv."""
+        spec = next((item for item in VIEW_MODES if item[0] == label), None)
+        if spec is None:
+            return
+        name, keepaspect, panscan, unscaled = spec
+        self._view_mode = name
+        self._aspect_mode = ASPECT_RATIOS[0][0]
+        if self._mpv is not None:
+            try:
+                self._mpv.keepaspect = "yes" if keepaspect else "no"
+                self._mpv.panscan = float(panscan)
+                self._mpv.video_unscaled = "yes" if unscaled else "no"
+                self._mpv.video_aspect_override = "no"
+            except Exception as exc:
+                log.warning("Failed to set view mode %s: %s", name, exc)
+        self.aspect_changed.emit(self._aspect_mode)
+        self.view_mode_changed.emit(name)
+        if show_osd:
+            self.show_osd(name, 1100)
+
+    def cycle_view_mode(self, show_osd: bool = True) -> str:
+        """Cycle Fit to Screen -> Stretch -> Crop -> 100% (resetting manual ratio to Fit to Screen)."""
+        labels = [name for name, _, _, _ in VIEW_MODES]
+        if self._view_mode in labels:
+            nxt = labels[(labels.index(self._view_mode) + 1) % len(labels)]
+        else:
+            nxt = labels[0]
+        self.set_view_mode(nxt, show_osd=show_osd)
+        return nxt
+
     def set_aspect_ratio(self, label: str, show_osd: bool = True) -> None:
         mapping = dict(ASPECT_RATIOS)
         if label not in mapping:
             return
         self._aspect_mode = label
+        if label == ASPECT_RATIOS[0][0]:
+            self._view_mode = VIEW_MODES[0][0]
+        else:
+            self._view_mode = label
         if self._mpv is not None:
             try:
+                self._mpv.keepaspect = "yes"
+                self._mpv.panscan = 0.0
+                self._mpv.video_unscaled = "no"
                 self._mpv.video_aspect_override = mapping[label]
             except Exception as exc:
                 log.warning("Failed to set aspect ratio %s: %s", label, exc)
         self.aspect_changed.emit(label)
+        self.view_mode_changed.emit(self._view_mode)
         if show_osd:
             self.show_osd(f"Aspect Ratio: {label}", 1000)
 
@@ -1254,8 +1391,8 @@ class MpvController(QObject):
         return nxt
 
     def reset_video_geometry(self) -> None:
-        """Reset aspect ratio, crop, and zoom back to defaults."""
-        self.set_aspect_ratio(ASPECT_RATIOS[0][0], show_osd=False)
+        """Reset aspect ratio, view mode, crop, and zoom back to defaults."""
+        self.set_view_mode(VIEW_MODES[0][0], show_osd=False)
         self.set_crop_mode(CROP_RATIOS[0][0], show_osd=False)
         self.set_zoom(1.0, show_osd=False)
         self.show_osd("Aspect / Crop / Zoom Reset", 1100)

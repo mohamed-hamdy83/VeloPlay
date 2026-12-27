@@ -29,11 +29,14 @@ from PySide6.QtWidgets import (
 )
 
 from src.library.models import (
-    DEFAULT_SKIP_INTRO_SECONDS,
     BookmarkRecord,
     format_display_filename,
 )
-from src.player.adjustments import AudioEqualizer, VideoAdjustments
+from src.player.adjustments import (
+    NIGHT_MODE_ADJUSTMENTS,
+    AudioEqualizer,
+    VideoAdjustments,
+)
 from src.player.controls import SeekSlider, VectorIconButton, VolumeSlider
 from src.player.intro_detector import (
     extract_skip_windows_from_chapters,
@@ -50,6 +53,7 @@ from src.player.mpv_widget import (
     LOOP_SINGLE,
     SPEED_PRESETS,
     SPEED_STEP,
+    VIEW_MODES,
     ZOOM_LEVELS,
     MpvController,
     MpvSurface,
@@ -65,7 +69,7 @@ from src.player.popups import (
     VideoAdjustmentsPopup,
 )
 from src.player.subtitles import SubtitleStyle, guess_subtitle_lang
-from src.win32_utils import ensure_overlay_zorder
+from src.win32_utils import ensure_overlay_zorder, sync_child_hwnd_geometry
 
 SEEK_SLIDER_MAX = 10000
 OVERLAY_MARGIN = 14
@@ -173,46 +177,65 @@ class FloatingOverlayBar(QWidget):
     def set_drag_mode(self, mode: str) -> None:
         self._drag_mode = mode if mode in ("none", "window", "delta") else "none"
         self._dragging = False
+        self._drag_press_global: QPoint | None = None
         self.setCursor(
             Qt.CursorShape.SizeAllCursor if self._drag_mode != "none" else Qt.CursorShape.ArrowCursor
         )
 
+    def set_drag_owner(self, owner_window: QWidget) -> None:
+        """Retarget drag/system-move owner without reparenting this Qt.Tool window."""
+        self._owner_window = owner_window
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if self._drag_mode != "none" and event.button() == Qt.MouseButton.LeftButton:
+            # Never start a window/PiP drag when clicking a child button/control.
+            child = self.childAt(event.position().toPoint())
+            if isinstance(child, QPushButton):
+                super().mousePressEvent(event)
+                return
+            gpos = event.globalPosition().toPoint()
+            self._drag_press_global = gpos
+            self._drag_last_global = gpos
+            self._dragging = False
             if self._drag_mode == "window":
-                handle = self._owner_window.windowHandle()
-                if handle is not None and handle.startSystemMove():
-                    event.accept()
-                    return
-                self._dragging = True
-                self._drag_offset = (
-                    event.globalPosition().toPoint() - self._owner_window.frameGeometry().topLeft()
-                )
-            else:
-                self._dragging = True
-                self._drag_last_global = event.globalPosition().toPoint()
+                self._drag_offset = gpos - self._owner_window.frameGeometry().topLeft()
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
-        if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+        if (
+            self._drag_mode != "none"
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and self._drag_press_global is not None
+        ):
             gpos = event.globalPosition().toPoint()
-            if self._drag_mode == "window":
-                self._owner_window.move(gpos - self._drag_offset)
-            elif self._drag_mode == "delta":
-                dx = gpos.x() - self._drag_last_global.x()
-                dy = gpos.y() - self._drag_last_global.y()
-                self._drag_last_global = gpos
-                if dx or dy:
-                    self.drag_delta.emit(dx, dy)
-            event.accept()
-            return
+            if not self._dragging and (gpos - self._drag_press_global).manhattanLength() >= 6:
+                self._dragging = True
+                if self._drag_mode == "window":
+                    handle = self._owner_window.windowHandle()
+                    if handle is not None and handle.startSystemMove():
+                        self._dragging = False
+                        self._drag_press_global = None
+                        event.accept()
+                        return
+            if self._dragging:
+                if self._drag_mode == "window":
+                    self._owner_window.move(gpos - self._drag_offset)
+                elif self._drag_mode == "delta":
+                    dx = gpos.x() - self._drag_last_global.x()
+                    dy = gpos.y() - self._drag_last_global.y()
+                    self._drag_last_global = gpos
+                    if dx or dy:
+                        self.drag_delta.emit(dx, dy)
+                event.accept()
+                return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
-        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_mode != "none":
             self._dragging = False
+            self._drag_press_global = None
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -276,6 +299,7 @@ class PlayerView(QWidget):
         layout.addWidget(self.surface)
 
         self._owner_window: QWidget | None = None
+        self._overlay_owner: QWidget | None = None
         self._top_bar: FloatingOverlayBar | None = None
         self._bottom_bar: FloatingOverlayBar | None = None
         self._mini_pip_bar: FloatingOverlayBar | None = None
@@ -284,6 +308,7 @@ class PlayerView(QWidget):
         self._eq_popup: AudioEqualizerPopup | None = None
         self._sleep_popup: SleepTimerPopup | None = None
         self._speed_pill: SpeedHoldPill | None = None
+        self._center_osd_pill: SpeedHoldPill | None = None
         self._skip_intro_pill: SkipIntroPill | None = None
         self._stats_overlay: StatsOverlay | None = None
         self._active_popup: OverlayPopup | None = None
@@ -291,8 +316,6 @@ class PlayerView(QWidget):
         self._mini_pip_bar_visible = False
         self._unlock_visible = False
         self._stats_visible = False
-        self._skip_intro_seconds = DEFAULT_SKIP_INTRO_SECONDS
-        self._folder_skip_seconds: int | None = None
         self._chapter_skip_windows: list[dict[str, Any]] = []
         self._active_skip_window: dict[str, Any] | None = None
         self._bookmarks: list[BookmarkRecord] = []
@@ -317,6 +340,7 @@ class PlayerView(QWidget):
         # Overlay widgets (created in attach_overlays)
         self._back_btn: QPushButton | None = None
         self._title_label: QLabel | None = None
+        self._chapters_btn: QPushButton | None = None
         self._pip_btn: QPushButton | None = None
         self._lock_btn: QPushButton | None = None
         self._top_more_btn: _OverflowMenuButton | None = None
@@ -332,7 +356,8 @@ class PlayerView(QWidget):
         self._seek_slider: SeekSlider | None = None
         self._time_label: QLabel | None = None
         self._speed_btn: QPushButton | None = None
-        self._audio_btn: QPushButton | None = None
+        self._night_mode_btn: VectorIconButton | None = None
+        self._aspect_cycle_btn: VectorIconButton | None = None
         self._sub_btn: QPushButton | None = None
         self._mute_btn: VectorIconButton | None = None
         self._volume_slider: VolumeSlider | None = None
@@ -345,9 +370,22 @@ class PlayerView(QWidget):
         self._auto_hide_timer.setInterval(AUTO_HIDE_MS)
         self._auto_hide_timer.timeout.connect(self._on_auto_hide_timeout)
 
+        # Dedicated lightweight hover poller for compact PiP (45ms, only runs while PiP is visible)
+        self._pip_hover_timer = QTimer(self)
+        self._pip_hover_timer.setInterval(45)
+        self._pip_hover_timer.timeout.connect(self._poll_pip_hover)
+
+        # Coalesces intermediate MpvSurface backbuffer resizes during live PiP corner drags
+        self._pip_resize_timer = QTimer(self)
+        self._pip_resize_timer.setSingleShot(True)
+        self._pip_resize_timer.setInterval(24)
+        self._pip_resize_timer.timeout.connect(self._flush_coalesced_pip_surface_resize)
+        self._last_coalesced_pip_size: tuple[int, int] = (0, 0)
+
+        # Short 300ms grace timer before hiding the compact PiP bar after leaving PiP rect
         self._mini_pip_hide_timer = QTimer(self)
         self._mini_pip_hide_timer.setSingleShot(True)
-        self._mini_pip_hide_timer.setInterval(AUTO_HIDE_MS)
+        self._mini_pip_hide_timer.setInterval(300)
         self._mini_pip_hide_timer.timeout.connect(self._on_mini_pip_hide_timeout)
 
         # Lightweight cursor watcher so mouse movement wakes overlays even over native HWND
@@ -359,6 +397,11 @@ class PlayerView(QWidget):
         self._save_timer = QTimer(self)
         self._save_timer.setInterval(PROGRESS_SAVE_INTERVAL_MS)
         self._save_timer.timeout.connect(self.save_current_progress)
+
+        self._center_osd_timer = QTimer(self)
+        self._center_osd_timer.setSingleShot(True)
+        self._center_osd_timer.setInterval(1100)
+        self._center_osd_timer.timeout.connect(self.hide_center_osd_pill)
 
         self._connect_controller()
 
@@ -379,18 +422,23 @@ class PlayerView(QWidget):
         return self._in_mini_pip
 
     @property
+    def _is_compact_pip(self) -> bool:
+        return bool(self._in_mini_pip or self._is_pip)
+
+    @property
+    def compact_pip_buttons(self) -> tuple[QWidget | None, ...]:
+        return (self._mini_pip_play_btn, self._mini_pip_expand_btn, self._mini_pip_close_btn)
+
+    def set_overlay_owner(self, owner_window: QWidget | None) -> None:
+        """Set the Win32 GWLP_HWNDPARENT owner & drag target for compact PiP overlays."""
+        target = owner_window or self._owner_window
+        self._overlay_owner = target
+        if self._mini_pip_bar is not None and target is not None:
+            self._mini_pip_bar.set_drag_owner(target)
+
+    @property
     def is_actively_playing(self) -> bool:
         return bool(self.controller.current_path) and not self.controller.is_paused
-
-    @property
-    def skip_intro_seconds(self) -> int:
-        return self._skip_intro_seconds
-
-    @property
-    def effective_skip_seconds(self) -> int:
-        if self._folder_skip_seconds is not None:
-            return self._folder_skip_seconds
-        return self._skip_intro_seconds
 
     @property
     def active_skip_window(self) -> dict[str, Any] | None:
@@ -403,14 +451,6 @@ class PlayerView(QWidget):
     @property
     def stats_overlay_visible(self) -> bool:
         return bool(self._stats_visible and self._stats_overlay is not None and self._stats_overlay.isVisible())
-
-    def set_skip_intro_seconds(self, seconds: int) -> None:
-        self._skip_intro_seconds = max(5, min(600, int(seconds)))
-
-    def set_folder_skip_seconds(self, seconds: int | None) -> None:
-        self._folder_skip_seconds = (
-            None if seconds is None else max(5, min(600, int(seconds)))
-        )
 
     def _sync_seek_intro_highlight(self) -> None:
         if self._seek_slider is None:
@@ -484,6 +524,15 @@ class PlayerView(QWidget):
         self._update_bottom_more_badge()
 
     def _update_chapters_button(self) -> None:
+        if self._chapters_btn is not None:
+            has_chapters = bool(self.controller.chapters)
+            self._chapters_btn.setVisible(has_chapters and not self._is_pip)
+            self._chapters_btn.setEnabled(has_chapters)
+            if has_chapters:
+                self._chapters_btn.setText(f"Chapters ({len(self.controller.chapters)}) ▾")
+                self._chapters_btn.setToolTip(
+                    f"Jump to chapter ({len(self.controller.chapters)} chapters · PageUp / PageDown)"
+                )
         self._update_top_more_badge()
 
     def _update_top_more_badge(self) -> None:
@@ -498,7 +547,7 @@ class PlayerView(QWidget):
         else:
             self._top_more_btn.set_badge_color(None)
             self._top_more_btn.setToolTip(
-                "More options (Auto-Next, Queue, Open, HW Decoder, Sleep, Chapters, Stats)"
+                "More options (Auto-Next, Queue, Open, HW Decoder, Sleep, Stats)"
             )
 
     def _update_bottom_more_badge(self) -> None:
@@ -513,8 +562,10 @@ class PlayerView(QWidget):
             or self.controller.loop_mode != LOOP_OFF
             or self.controller.ab_loop != (None, None)
             or self.controller.aspect_mode != ASPECT_RATIOS[0][0]
+            or self.controller.view_mode != VIEW_MODES[0][0]
             or self.controller.crop_mode != CROP_RATIOS[0][0]
             or abs(self.controller.zoom_factor - 1.0) > 0.02
+            or self.controller.audio_delay_ms != 0
             or bool(self._bookmarks)
         )
         self._bottom_more_btn.set_badge_color("#1E88E5" if has_active else None)
@@ -523,18 +574,27 @@ class PlayerView(QWidget):
         if not self.controller.current_path:
             return
         active = self._active_skip_window
-        if active is not None:
-            target_sec = int(active["end_ms"]) / 1000.0
-            label = str(active.get("label") or "Skip Intro")
-            self._active_skip_window = None
-            if self._skip_intro_pill is not None:
-                self._skip_intro_pill.hide_pill()
-            self.controller.seek_absolute(target_sec, exact=True)
-            self.controller.show_osd(label, 900)
+        if active is None:
             return
-        sec = self.effective_skip_seconds
-        self.controller.seek_relative(sec)
-        self.controller.show_osd(f"Skip +{sec}s", 900)
+        target_sec = int(active["end_ms"]) / 1000.0
+        label = str(active.get("label") or "Skip Intro")
+        self._active_skip_window = None
+        if self._skip_intro_pill is not None:
+            self._skip_intro_pill.hide_pill()
+        self.controller.seek_absolute(target_sec, exact=True)
+        self.controller.show_osd(label, 900)
+
+    def show_center_osd_pill(self, text: str, duration_ms: int = 1100) -> None:
+        if self._center_osd_pill is None:
+            return
+        self._center_osd_pill.set_text(text)
+        self._center_osd_pill.show_centered(self.surface)
+        self._center_osd_timer.start(max(300, int(duration_ms)))
+
+    def hide_center_osd_pill(self) -> None:
+        self._center_osd_timer.stop()
+        if self._center_osd_pill is not None and self._center_osd_pill.isVisible():
+            self._center_osd_pill.hide()
 
     def show_speed_hold_pill(self, text: str = "2.0x ▸▸") -> None:
         if self._speed_pill is None:
@@ -589,10 +649,8 @@ class PlayerView(QWidget):
         video_adjustments: VideoAdjustments | None = None,
         audio_equalizer: AudioEqualizer | None = None,
         audio_normalize: bool = False,
-        skip_intro_seconds: int = DEFAULT_SKIP_INTRO_SECONDS,
     ) -> None:
         self._autoplay_next = bool(autoplay_next)
-        self.set_skip_intro_seconds(skip_intro_seconds)
         self.controller.configure_defaults(
             hwdec_enabled=hwdec_enabled,
             volume=volume,
@@ -619,7 +677,7 @@ class PlayerView(QWidget):
             return
         self._owner_window = main_window
 
-        # --- Clean Top Bar (← Library | Title | PiP | Lock | ⋮) ---
+        # --- Clean Top Bar (← Library | Title | Chapters | PiP | Lock | ⋮) ---
         top_bar = FloatingOverlayBar(main_window, bar_height=TOP_BAR_HEIGHT)
         top_bar.wheel_volume_step.connect(self._on_wheel_volume)
         top_layout = QHBoxLayout(top_bar.card)
@@ -634,6 +692,14 @@ class PlayerView(QWidget):
         title_label.setMinimumWidth(60)
         title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
+        chapters_btn = self._make_overlay_btn(
+            "Chapters ▾",
+            "Jump to chapter (PageUp / PageDown)",
+        )
+        chapters_btn.clicked.connect(self._show_chapters_menu)
+        chapters_btn.setVisible(False)
+        chapters_btn.setEnabled(False)
+
         pip_btn = self._make_overlay_btn(
             "PiP",
             "Picture-in-Picture / Always-on-Top mini-player (Alt+P)",
@@ -647,7 +713,7 @@ class PlayerView(QWidget):
         lock_btn.clicked.connect(lambda: self.set_screen_locked(True))
 
         top_more_btn = _OverflowMenuButton(
-            "More options (Auto-Next, Queue, Open, HW Decoder, Sleep, Chapters, Stats)"
+            "More options (Auto-Next, Queue, Open, HW Decoder, Sleep, Stats)"
         )
         top_more_btn.clicked.connect(self._show_top_more_menu)
 
@@ -662,6 +728,7 @@ class PlayerView(QWidget):
 
         top_layout.addWidget(back_btn)
         top_layout.addWidget(title_label, 1)
+        top_layout.addWidget(chapters_btn)
         top_layout.addWidget(pip_btn)
         top_layout.addWidget(lock_btn)
         top_layout.addWidget(top_more_btn)
@@ -699,15 +766,15 @@ class PlayerView(QWidget):
         mini_title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         mini_expand_btn = self._make_icon_btn("fullscreen", "Expand to full player")
-        mini_expand_btn.clicked.connect(self.mini_pip_expand_requested.emit)
+        mini_expand_btn.clicked.connect(self._on_compact_pip_expand_clicked)
 
         mini_close_btn = QPushButton("×")
         mini_close_btn.setObjectName("popupCloseBtn")
         mini_close_btn.setFixedSize(26, 26)
         mini_close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         mini_close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        mini_close_btn.setToolTip("Close Mini-PiP (save & stop)")
-        mini_close_btn.clicked.connect(self.mini_pip_close_requested.emit)
+        mini_close_btn.setToolTip("Close PiP")
+        mini_close_btn.clicked.connect(self._on_compact_pip_close_clicked)
 
         mini_layout.addWidget(mini_play_btn)
         mini_layout.addWidget(mini_title_lbl, 1)
@@ -756,11 +823,20 @@ class PlayerView(QWidget):
         )
         speed_btn.clicked.connect(self._show_speed_menu)
 
-        audio_btn = self._make_overlay_btn(
-            "Audio ▾",
-            "Audio Track (B) and Audio Sync Delay (J / K)",
+        night_mode_btn = self._make_icon_btn(
+            "moon",
+            "Picture Night Mode: Off",
         )
-        audio_btn.clicked.connect(self._show_audio_menu)
+        night_mode_btn.setCheckable(True)
+        night_mode_btn.setChecked(self.controller.video_adjustments.is_night_mode)
+        night_mode_btn.toggled.connect(self._on_night_mode_toggled)
+
+        aspect_cycle_btn = self._make_icon_btn(
+            "aspect_fit",
+            "Aspect Ratio: Fit to Screen (click to cycle)",
+        )
+        aspect_cycle_btn.setFixedSize(30, 28)
+        aspect_cycle_btn.clicked.connect(self._on_cycle_view_mode_clicked)
 
         sub_btn = self._make_overlay_btn(
             "Sub ▾",
@@ -781,7 +857,7 @@ class PlayerView(QWidget):
         volume_label.setFixedWidth(36)
 
         bottom_more_btn = _OverflowMenuButton(
-            "More Controls (EQ, Picture, Aspect, Bookmarks, Loop, A-B Repeat, Next Frame)"
+            "More Controls (Audio Track, EQ, Picture, Aspect Ratio, Bookmarks, Loop, A-B Repeat, Next Frame)"
         )
         bottom_more_btn.clicked.connect(self._show_bottom_more_menu)
 
@@ -795,8 +871,10 @@ class PlayerView(QWidget):
         controls_row.addWidget(time_label)
         controls_row.addStretch(1)
         controls_row.addWidget(speed_btn)
-        controls_row.addWidget(audio_btn)
         controls_row.addWidget(sub_btn)
+        controls_row.addSpacing(2)
+        controls_row.addWidget(night_mode_btn)
+        controls_row.addWidget(aspect_cycle_btn)
         controls_row.addSpacing(4)
         controls_row.addWidget(mute_btn)
         controls_row.addWidget(volume_slider)
@@ -829,6 +907,7 @@ class PlayerView(QWidget):
         sleep_popup.closed.connect(self._on_popup_closed)
 
         speed_pill = SpeedHoldPill(main_window)
+        center_osd_pill = SpeedHoldPill(main_window)
         skip_intro_pill = SkipIntroPill(main_window)
         skip_intro_pill.clicked.connect(self.skip_intro)
         stats_overlay = StatsOverlay(main_window, self.controller.get_stats_snapshot)
@@ -841,10 +920,12 @@ class PlayerView(QWidget):
         self._eq_popup = eq_popup
         self._sleep_popup = sleep_popup
         self._speed_pill = speed_pill
+        self._center_osd_pill = center_osd_pill
         self._skip_intro_pill = skip_intro_pill
         self._stats_overlay = stats_overlay
         self._back_btn = back_btn
         self._title_label = title_label
+        self._chapters_btn = chapters_btn
         self._pip_btn = pip_btn
         self._lock_btn = lock_btn
         self._top_more_btn = top_more_btn
@@ -860,7 +941,8 @@ class PlayerView(QWidget):
         self._seek_slider = seek_slider
         self._time_label = time_label
         self._speed_btn = speed_btn
-        self._audio_btn = audio_btn
+        self._night_mode_btn = night_mode_btn
+        self._aspect_cycle_btn = aspect_cycle_btn
         self._sub_btn = sub_btn
         self._mute_btn = mute_btn
         self._volume_slider = volume_slider
@@ -918,6 +1000,7 @@ class PlayerView(QWidget):
         c.hwdec_enabled_changed.connect(self._on_hwdec_enabled_changed)
         c.hwdec_current_changed.connect(self._on_hwdec_current)
         c.aspect_changed.connect(lambda _lbl: self._update_aspect_button())
+        c.view_mode_changed.connect(lambda _lbl: self._update_aspect_button())
         c.crop_changed.connect(lambda _lbl: self._update_aspect_button())
         c.zoom_changed.connect(lambda _z: self._update_aspect_button())
         c.video_adjustments_changed.connect(self._on_video_adjustments_changed)
@@ -1028,6 +1111,7 @@ class PlayerView(QWidget):
     def stop_and_clear(self) -> None:
         self._save_timer.stop()
         self.hide_speed_hold_pill()
+        self.hide_center_osd_pill()
         self.hide_skip_intro_pill()
         self.hide_stats_overlay()
         self.controller.stop()
@@ -1061,6 +1145,7 @@ class PlayerView(QWidget):
             self.save_current_progress()
             self._save_timer.stop()
             self.hide_speed_hold_pill()
+            self.hide_center_osd_pill()
             self.hide_skip_intro_pill()
             self.hide_stats_overlay()
             if not self._in_mini_pip:
@@ -1069,59 +1154,122 @@ class PlayerView(QWidget):
             self.surface.cancel_pending_click()
             self.hide_overlays(force=True)
 
+    def _on_compact_pip_expand_clicked(self) -> None:
+        if self._is_pip:
+            self.pip_toggle_requested.emit()
+        else:
+            self.mini_pip_expand_requested.emit()
+
+    def _on_compact_pip_close_clicked(self) -> None:
+        if self._is_pip:
+            self.close_window_requested.emit()
+        else:
+            self.mini_pip_close_requested.emit()
+
+    def _surface_pos_in_owner(self, owner: QWidget) -> QPoint:
+        """Compute MpvSurface's logical top-left in owner's client coords via Qt hierarchy."""
+        pt = QPoint(0, 0)
+        cur: QWidget | None = self.surface
+        while cur is not None and cur is not owner:
+            pt += cur.pos()
+            cur = cur.parentWidget()
+        return pt
+
+    def _active_surface_owner(self) -> QWidget | None:
+        if self._is_compact_pip and self._overlay_owner is not None:
+            return self._overlay_owner
+        return self._owner_window
+
+    def _surface_global_top_left(self) -> QPoint:
+        owner = self._active_surface_owner()
+        if owner is not None:
+            return owner.mapToGlobal(self._surface_pos_in_owner(owner))
+        return self.surface.mapToGlobal(QPoint(0, 0))
+
+    def _sync_surface_hwnd_geometry(self) -> None:
+        """Synchronize MpvSurface's native Win32 child HWND with its Qt geometry."""
+        owner = self._active_surface_owner()
+        if owner is None or not self.surface.internalWinId():
+            return
+        client_pt = self._surface_pos_in_owner(owner)
+        dpr = float(self.surface.devicePixelRatioF() or 1.0)
+        sync_child_hwnd_geometry(
+            int(self.surface.winId()),
+            int(owner.winId()),
+            int(round(client_pt.x() * dpr)),
+            int(round(client_pt.y() * dpr)),
+            max(1, int(round(self.surface.width() * dpr))),
+            max(1, int(round(self.surface.height() * dpr))),
+        )
+
+    def _set_compact_pip_active(self, enabled: bool, *, is_manual: bool) -> None:
+        """Shared activation/deactivation path for BOTH Auto PiP and Manual PiP."""
+        outer = self.layout()
+        if enabled:
+            self._auto_hide_timer.stop()
+            self._cursor_timer.stop()
+            self.hide_speed_hold_pill()
+            self.hide_center_osd_pill()
+            self.hide_skip_intro_pill()
+            self.hide_stats_overlay()
+            self.hide_overlays(force=True)
+            self._set_cursor_hidden(False)
+            # PipWindow draws the single crisp 1px accent border; avoid double borders.
+            self.setStyleSheet("")
+            if outer is not None:
+                outer.setContentsMargins(0, 0, 0, 0)
+            if self._mini_pip_bar is not None:
+                self._mini_pip_bar.set_drag_mode("window")
+            if self._mini_pip_close_btn is not None:
+                self._mini_pip_close_btn.setToolTip(
+                    "Close PiP" if is_manual else "Close Mini-PiP (save & stop)"
+                )
+            if self._mini_pip_play_btn is not None:
+                self._mini_pip_play_btn.set_icon_kind(
+                    "play" if self.controller.is_paused else "pause"
+                )
+            self.surface.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.surface.set_drag_enabled(True, system_move=True, resize_passthrough=True)
+            if self.controller.current_path:
+                self._save_timer.start()
+            self._pip_hover_timer.start()
+            self.surface.disable_embedded_input()
+            self._update_elided_title()
+            self.sync_overlay_geometry()
+            self._show_mini_pip_bar(auto_hide=False)
+        else:
+            self._pip_hover_timer.stop()
+            self._mini_pip_hide_timer.stop()
+            if self._mini_pip_bar is not None:
+                self._mini_pip_bar.hide()
+                self._mini_pip_bar.set_drag_mode("delta")
+            self._mini_pip_bar_visible = False
+            self.surface.set_drag_enabled(False, system_move=False, resize_passthrough=False)
+            self.surface.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            if outer is not None:
+                outer.setContentsMargins(0, 0, 0, 0)
+            self.setStyleSheet("")
+            self.surface.disable_embedded_input()
+            self._sync_surface_hwnd_geometry()
+
     def set_mini_pip_mode(self, enabled: bool) -> None:
-        """Toggle in-window bottom-right Mini-PiP presentation without reparenting the HWND."""
+        """Toggle compact in-app Auto PiP mode using the shared PipWindow path."""
         enabled = bool(enabled)
         if enabled == self._in_mini_pip:
             if enabled:
                 self.sync_overlay_geometry()
-                self._show_mini_pip_bar(auto_hide=True)
+                self._show_mini_pip_bar(auto_hide=False)
             return
         self._in_mini_pip = enabled
         self.close_active_popup()
         if self._seek_slider is not None:
             self._seek_slider.hide_preview()
         self.surface.cancel_pending_click()
-        outer = self.layout()
         if enabled:
             self._is_active_view = False
-            self._auto_hide_timer.stop()
-            self.hide_speed_hold_pill()
-            self.hide_skip_intro_pill()
-            self.hide_stats_overlay()
-            self.hide_overlays(force=True)
-            self._set_cursor_hidden(False)
-            self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-            self.setStyleSheet("PlayerView { border: 2px solid #1E88E5; background-color: #0B0D11; }")
-            if outer is not None:
-                outer.setContentsMargins(2, 2, 2, 2)
-            self.surface.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            self.surface.set_drag_enabled(True)
-            if self._mini_pip_play_btn is not None:
-                self._mini_pip_play_btn.set_icon_kind(
-                    "play" if self.controller.is_paused else "pause"
-                )
-            self._last_cursor_pos = QCursor.pos()
-            if self.controller.current_path:
-                self._save_timer.start()
-            self._cursor_timer.start()
-            self.surface.disable_embedded_input()
-            self._update_elided_title()
-            self.sync_overlay_geometry()
-            self._show_mini_pip_bar(auto_hide=True)
+            self._set_compact_pip_active(True, is_manual=False)
         else:
-            self._mini_pip_hide_timer.stop()
-            if self._mini_pip_bar is not None:
-                self._mini_pip_bar.hide()
-            self._mini_pip_bar_visible = False
-            self.surface.set_drag_enabled(False)
-            self.surface.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            if outer is not None:
-                outer.setContentsMargins(0, 0, 0, 0)
-            self.setStyleSheet("")
-            if not self._is_active_view:
-                self._cursor_timer.stop()
-            self.surface.disable_embedded_input()
+            self._set_compact_pip_active(False, is_manual=False)
 
     def set_fullscreen_state(self, is_fullscreen: bool) -> None:
         self._is_fullscreen = is_fullscreen
@@ -1140,69 +1288,31 @@ class PlayerView(QWidget):
         self.surface.disable_embedded_input()
 
     def set_pip_mode(self, enabled: bool) -> None:
-        """Toggle compact draggable Picture-in-Picture overlay layout."""
+        """Toggle topmost Manual PiP mode using the EXACT same shared PipWindow path."""
         enabled = bool(enabled)
         self._is_pip = enabled
         self.close_active_popup()
         if self._seek_slider is not None:
             self._seek_slider.hide_preview()
+        self.surface.cancel_pending_click()
 
-        if self._top_bar is not None:
-            self._top_bar.set_bar_height(PIP_TOP_BAR_HEIGHT if enabled else TOP_BAR_HEIGHT)
-            self._top_bar.set_drag_enabled(enabled)
-        if self._bottom_bar is not None:
-            self._bottom_bar.set_bar_height(PIP_BOTTOM_BAR_HEIGHT if enabled else BOTTOM_BAR_HEIGHT)
-        if hasattr(self, "_bottom_outer") and self._bottom_outer is not None:
-            if enabled:
-                self._bottom_outer.setContentsMargins(10, 5, 10, 7)
-                self._bottom_outer.setSpacing(4)
-            else:
-                self._bottom_outer.setContentsMargins(10, 8, 10, 10)
-                self._bottom_outer.setSpacing(6)
-
-        # Top bar compact vs full controls
-        for w in (
-            self._back_btn,
-            self._lock_btn,
-            self._top_more_btn,
-        ):
-            if w is not None:
-                w.setVisible(not enabled)
-        if not enabled:
+        if enabled:
+            self._set_compact_pip_active(True, is_manual=True)
+            self.raise_overlays()
+        else:
+            self._set_compact_pip_active(False, is_manual=True)
+            if self._top_bar is not None:
+                self._top_bar.set_bar_height(TOP_BAR_HEIGHT)
+                self._top_bar.set_drag_enabled(False)
+            if self._bottom_bar is not None:
+                self._bottom_bar.set_bar_height(BOTTOM_BAR_HEIGHT)
+            self._update_chapters_button()
             self._update_top_more_badge()
-        if self._pip_close_btn is not None:
-            self._pip_close_btn.setVisible(enabled)
-        if self._pip_btn is not None:
-            self._pip_btn.setText("Expand" if enabled else "PiP")
-            self._pip_btn.setProperty("activeState", enabled)
-            self._pip_btn.setToolTip(
-                "Return to normal window (Alt+P / Esc)"
-                if enabled
-                else "Picture-in-Picture / Always-on-Top mini-player (Alt+P)"
-            )
-            _repolish(self._pip_btn)
-
-        # Bottom bar compact vs full controls (SeekSlider, Play/Pause, time, Mute stay visible)
-        desktop_only = (
-            self._prev_btn,
-            self._next_btn,
-            self._speed_btn,
-            self._audio_btn,
-            self._sub_btn,
-            self._volume_slider,
-            self._volume_label,
-            self._bottom_more_btn,
-            self._fs_btn,
-        )
-        for w in desktop_only:
-            if w is not None:
-                w.setVisible(not enabled)
-
-        self.sync_overlay_geometry()
-        self.surface.disable_embedded_input()
-        if self._is_active_view:
-            self.show_overlays()
-        self.raise_overlays()
+            self.sync_overlay_geometry()
+            if self._is_active_view:
+                self._cursor_timer.start()
+                self.show_overlays()
+            self.raise_overlays()
 
     def set_screen_locked(self, locked: bool) -> None:
         """Lock/unlock accidental player interactions, showing a single unlock chip on hover."""
@@ -1212,6 +1322,7 @@ class PlayerView(QWidget):
         self._screen_locked = locked
         if locked:
             self.close_active_popup()
+            self.hide_center_osd_pill()
             self.hide_skip_intro_pill()
             if self._seek_slider is not None:
                 self._seek_slider.hide_preview()
@@ -1266,6 +1377,7 @@ class PlayerView(QWidget):
             self._eq_popup,
             self._sleep_popup,
             self._speed_pill,
+            self._center_osd_pill,
             self._skip_intro_pill,
             self._stats_overlay,
         ):
@@ -1278,17 +1390,96 @@ class PlayerView(QWidget):
     # ------------------------------------------------------------------
     # Synchronized Frameless Overlay Positioning & Z-Order
     # ------------------------------------------------------------------
+    def set_pip_sizemove_active(self, active: bool) -> None:
+        """Pause hover polling during native WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE loop."""
+        if active:
+            self._pip_hover_timer.stop()
+            self._mini_pip_hide_timer.stop()
+            self._last_coalesced_pip_size = (self.surface.width(), self.surface.height())
+        else:
+            self._pip_resize_timer.stop()
+            if self._is_compact_pip and self.isVisible():
+                self.sync_overlay_geometry()
+                self._pip_hover_timer.start()
+
+    def _flush_coalesced_pip_surface_resize(self) -> None:
+        """Apply one coalesced Win32 SetWindowPos resize to MpvSurface during live PiP drag."""
+        if not self._is_compact_pip:
+            return
+        owner = self._active_surface_owner()
+        if owner is None or not self.surface.internalWinId():
+            return
+        from src.player.pip_window import should_apply_coalesced_resize
+
+        target_w = max(1, owner.width() - 2)
+        target_h = max(1, owner.height() - 2)
+        last_w, last_h = self._last_coalesced_pip_size
+        if not should_apply_coalesced_resize(target_w, target_h, last_w, last_h):
+            return
+        self._last_coalesced_pip_size = (target_w, target_h)
+        dpr = float(self.surface.devicePixelRatioF() or 1.0)
+        sync_child_hwnd_geometry(
+            int(self.surface.winId()),
+            int(owner.winId()),
+            int(round(1 * dpr)),
+            int(round(1 * dpr)),
+            max(1, int(round(target_w * dpr))),
+            max(1, int(round(target_h * dpr))),
+        )
+
+    def sync_pip_bar_position_fast(self) -> None:
+        """Lightweight position/size sync of the compact PiP bar during live resize/move."""
+        if not self._is_compact_pip or self._mini_pip_bar is None or not self._mini_pip_bar_visible:
+            return
+        owner = self._active_surface_owner()
+        if owner is not None and owner.isVisible():
+            origin = owner.mapToGlobal(QPoint(1, 1))
+            inner_w = max(1, owner.width() - 2)
+            inner_h = max(1, owner.height() - 2)
+            if not self._pip_resize_timer.isActive() and (inner_w, inner_h) != self._last_coalesced_pip_size:
+                self._pip_resize_timer.start()
+        else:
+            origin = self._surface_global_top_left()
+            inner_w = self.surface.width()
+            inner_h = self.surface.height()
+        inset = 6
+        bar_w = max(180, inner_w - inset * 2)
+        bar_h = self._mini_pip_bar.bar_height
+        bx = origin.x() + inset
+        by = origin.y() + inner_h - bar_h - inset
+        import sys
+
+        if sys.platform == "win32" and self._mini_pip_bar.internalWinId():
+            import ctypes
+            from ctypes import wintypes
+
+            dpr = float(self._mini_pip_bar.devicePixelRatioF() or 1.0)
+            ctypes.windll.user32.SetWindowPos(
+                wintypes.HWND(int(self._mini_pip_bar.winId())),
+                None,
+                int(round(bx * dpr)),
+                int(round(by * dpr)),
+                max(1, int(round(bar_w * dpr))),
+                max(1, int(round(bar_h * dpr))),
+                0x0004 | 0x0010,  # SWP_NOZORDER | SWP_NOACTIVATE
+            )
+            return
+        mini_rect = QRect(bx, by, bar_w, bar_h)
+        if self._mini_pip_bar.geometry() != mini_rect:
+            self._mini_pip_bar.setGeometry(mini_rect)
+
     def sync_overlay_geometry(self) -> None:
         if self._top_bar is None or self._bottom_bar is None:
             return
         if not self.isVisible():
             return
 
-        if self._in_mini_pip:
+        if self._is_compact_pip:
+            self._sync_surface_hwnd_geometry()
             if self._mini_pip_bar is None:
                 return
-            top_left = self.surface.mapToGlobal(QPoint(0, 0))
-            inset = 8
+            top_left = self._surface_global_top_left()
+            inset = 6
             bar_w = max(180, self.surface.width() - inset * 2)
             mini_rect = QRect(
                 top_left.x() + inset,
@@ -1305,9 +1496,10 @@ class PlayerView(QWidget):
 
         if not self._is_active_view:
             return
+        self._sync_surface_hwnd_geometry()
 
         margin = PIP_OVERLAY_MARGIN if self._is_pip else OVERLAY_MARGIN
-        top_left = self.surface.mapToGlobal(QPoint(0, 0))
+        top_left = self._surface_global_top_left()
         width = max(240, self.surface.width() - margin * 2)
         height = self.surface.height()
 
@@ -1356,6 +1548,8 @@ class PlayerView(QWidget):
                 else OVERLAY_MARGIN + 8
             )
             self._speed_pill.show_centered_near_top(self.surface, top_offset=top_off)
+        if self._center_osd_pill is not None and self._center_osd_pill.isVisible():
+            self._center_osd_pill.show_centered(self.surface)
         if self._skip_intro_pill is not None and self._skip_intro_pill.isVisible():
             right_margin = PIP_OVERLAY_MARGIN if self._is_pip else OVERLAY_MARGIN
             self._skip_intro_pill.position_above_bottom_right(
@@ -1369,10 +1563,16 @@ class PlayerView(QWidget):
     def raise_overlays(self) -> None:
         if self._owner_window is None:
             return
-        owner_hwnd = int(self._owner_window.winId())
+        bar_owner = self._overlay_owner if (self._is_compact_pip and self._overlay_owner is not None) else self._owner_window
+        owner_hwnd = int(bar_owner.winId())
+        force_topmost = True if self._is_pip else (False if self._in_mini_pip else None)
         for win in self._all_overlay_windows():
             if win.isVisible():
-                ensure_overlay_zorder(int(win.winId()), owner_hwnd)
+                ensure_overlay_zorder(
+                    int(win.winId()),
+                    owner_hwnd,
+                    force_topmost=force_topmost,
+                )
 
     def has_active_popup_or_overlay(self) -> bool:
         """Return True if any floating bar, unlock chip, menu, or popup is active/open."""
@@ -1428,6 +1628,9 @@ class PlayerView(QWidget):
         self._auto_hide_timer.start()
 
     def show_overlays(self) -> None:
+        if self._is_compact_pip:
+            self._show_mini_pip_bar(auto_hide=True)
+            return
         if self._top_bar is None or self._bottom_bar is None or not self._is_active_view:
             return
         win = self._owner_window or self.window()
@@ -1452,17 +1655,45 @@ class PlayerView(QWidget):
                 )
         self._restart_auto_hide()
 
-    def _show_mini_pip_bar(self, *, auto_hide: bool = False) -> None:
-        if self._mini_pip_bar is None or not self._in_mini_pip or not self.isVisible():
+    def _pip_outer_rect(self) -> QRect:
+        """Return outer global frameGeometry of the active compact PiP window."""
+        pip_win = self._overlay_owner if (self._is_compact_pip and self._overlay_owner is not None) else self.window()
+        if pip_win is not None and pip_win.isVisible():
+            return pip_win.frameGeometry()
+        return QRect(self._surface_global_top_left(), self.surface.size())
+
+    def _poll_pip_hover(self) -> None:
+        """Lightweight ~45ms cursor poller driving instant, flicker-free PiP bar hover."""
+        if not self._is_compact_pip or not self.isVisible():
+            self._pip_hover_timer.stop()
             return
-        win = self._owner_window or self.window()
-        if win is not None and (win.isMinimized() or not win.isVisible()):
+        pip_win = self._overlay_owner if self._overlay_owner is not None else self.window()
+        if pip_win is not None and (not pip_win.isVisible() or pip_win.isMinimized()):
+            self._hide_mini_pip_bar()
+            self._pip_hover_timer.stop()
+            return
+        pos = QCursor.pos()
+        if self._is_cursor_over_mini_pip(pos) or (
+            self._mini_pip_bar_visible and bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+        ):
+            self._mini_pip_hide_timer.stop()
+            self._show_mini_pip_bar(auto_hide=False)
+        elif self._mini_pip_bar_visible and not self._mini_pip_hide_timer.isActive():
+            self._mini_pip_hide_timer.start()
+
+    def _show_mini_pip_bar(self, *, auto_hide: bool = False) -> None:
+        if self._mini_pip_bar is None or not self._is_compact_pip or not self.isVisible():
+            return
+        pip_win = self._overlay_owner if self._overlay_owner is not None else self.window()
+        if pip_win is not None and (pip_win.isMinimized() or not pip_win.isVisible()):
             return
         self.sync_overlay_geometry()
         if not self._mini_pip_bar_visible:
             self._mini_pip_bar.show()
             self._mini_pip_bar_visible = True
             self.raise_overlays()
+        if not self._pip_hover_timer.isActive():
+            self._pip_hover_timer.start()
         if auto_hide:
             self._mini_pip_hide_timer.start()
         else:
@@ -1475,10 +1706,9 @@ class PlayerView(QWidget):
         self._mini_pip_bar_visible = False
 
     def _is_cursor_over_mini_pip(self, global_pos: QPoint) -> bool:
-        if not self._in_mini_pip or not self.isVisible():
+        if not self._is_compact_pip or not self.isVisible():
             return False
-        surf_rect = QRect(self.surface.mapToGlobal(QPoint(0, 0)), self.surface.size())
-        if surf_rect.contains(global_pos):
+        if self._pip_outer_rect().contains(global_pos):
             return True
         if (
             self._mini_pip_bar is not None
@@ -1489,17 +1719,19 @@ class PlayerView(QWidget):
         return False
 
     def _on_mini_pip_hide_timeout(self) -> None:
-        if not self._in_mini_pip:
+        if not self._is_compact_pip:
             return
-        if self._is_cursor_over_mini_pip(QCursor.pos()):
-            self._mini_pip_hide_timer.start()
+        if self._is_cursor_over_mini_pip(QCursor.pos()) or bool(
+            QApplication.mouseButtons() & Qt.MouseButton.LeftButton
+        ):
+            self._mini_pip_hide_timer.stop()
             return
         self._hide_mini_pip_bar()
 
     def hide_overlays(self, force: bool = False) -> None:
         if self._seek_slider is not None:
             self._seek_slider.hide_preview()
-        if not force and self._menu_open:
+        if not force and (self._menu_open or self._is_compact_pip):
             return
         self._auto_hide_timer.stop()
         self._mini_pip_hide_timer.stop()
@@ -1534,7 +1766,7 @@ class PlayerView(QWidget):
             self._set_cursor_hidden(True)
 
     def _on_surface_clicked(self) -> None:
-        if self._in_mini_pip:
+        if self._is_compact_pip:
             if self._mini_pip_bar_visible:
                 self._hide_mini_pip_bar()
             else:
@@ -1552,8 +1784,8 @@ class PlayerView(QWidget):
             self.show_overlays()
 
     def _on_surface_double_clicked(self) -> None:
-        if self._in_mini_pip:
-            self.mini_pip_expand_requested.emit()
+        if self._is_compact_pip:
+            self._on_compact_pip_expand_clicked()
             return
         if self._screen_locked:
             self._show_unlock_chip()
@@ -1561,10 +1793,8 @@ class PlayerView(QWidget):
         self.fullscreen_toggle_requested.emit()
 
     def _on_surface_mouse_moved(self) -> None:
-        if self._in_mini_pip:
-            win = self._owner_window or self.window()
-            if win is None or (win.isActiveWindow() and not win.isMinimized()):
-                self._show_mini_pip_bar(auto_hide=True)
+        if self._is_compact_pip:
+            # Hover visibility is driven by the unified 45ms _pip_hover_timer.
             return
         if not self._is_active_view or self._menu_open:
             return
@@ -1642,8 +1872,8 @@ class PlayerView(QWidget):
             self.hide_stats_overlay()
             self.hide_overlays(force=True)
             return
-        if self._in_mini_pip:
-            if win is not None and not win.isActiveWindow():
+        if self._is_compact_pip:
+            if not self._is_pip and win is not None and not win.isActiveWindow():
                 self._hide_mini_pip_bar()
                 return
             pos = QCursor.pos()
@@ -1738,8 +1968,23 @@ class PlayerView(QWidget):
         self.audio_equalizer_setting_changed.emit(eq)
 
     def _on_normalize_toggled(self, enabled: bool) -> None:
-        self.controller.set_audio_normalize(enabled, show_osd=True)
-        self.audio_normalize_setting_changed.emit(bool(enabled))
+        want = bool(enabled)
+        self.controller.set_audio_normalize(want, show_osd=True)
+        if self._eq_popup is not None:
+            self._eq_popup.set_normalize(want, emit_signal=False)
+        self._update_eq_button()
+        self.audio_normalize_setting_changed.emit(want)
+
+    def _on_night_mode_toggled(self, enabled: bool) -> None:
+        target = NIGHT_MODE_ADJUSTMENTS if enabled else VideoAdjustments()
+        self.controller.set_video_adjustments(target, show_osd=True)
+        self._update_pic_button()
+        self.video_adjustments_setting_changed.emit(target)
+
+    def _on_cycle_view_mode_clicked(self) -> None:
+        mode = self.controller.cycle_view_mode(show_osd=False)
+        self._update_aspect_button()
+        self.show_center_osd_pill(mode, 1100)
 
     def _on_chapters_changed(self, chapters: list) -> None:
         if self._seek_slider is not None:
@@ -1955,27 +2200,6 @@ class PlayerView(QWidget):
         sleep_act = menu.addAction(sleep_label)
         sleep_act.triggered.connect(lambda: QTimer.singleShot(0, self._toggle_sleep_popup))
 
-        chapters = self.controller.chapters
-        if chapters:
-            ch_menu = menu.addMenu(f"Chapters ({len(chapters)})")
-            prev_act = ch_menu.addAction("Previous Chapter   PageUp")
-            prev_act.triggered.connect(self.controller.prev_chapter)
-            next_act = ch_menu.addAction("Next Chapter   PageDown")
-            next_act.triggered.connect(self.controller.next_chapter)
-            ch_menu.addSeparator()
-            group = QActionGroup(ch_menu)
-            group.setExclusive(True)
-            cur_idx = self.controller.current_chapter
-            for idx, ch in enumerate(chapters):
-                t_str = format_time(float(ch.get("time", 0.0)))
-                title = str(ch.get("title") or f"Chapter {idx + 1}")
-                act = QAction(f"{t_str} — {title}", ch_menu)
-                act.setCheckable(True)
-                act.setChecked(idx == cur_idx)
-                act.triggered.connect(lambda _c, i=idx: self.controller.seek_chapter(i))
-                group.addAction(act)
-                ch_menu.addAction(act)
-
         stats_act = QAction("Stats for Nerds   I", menu)
         stats_act.setCheckable(True)
         stats_act.setChecked(self.stats_overlay_visible)
@@ -1987,8 +2211,60 @@ class PlayerView(QWidget):
         menu = self._build_top_more_menu()
         self._exec_menu_below(self._top_more_btn, menu)
 
+    def _populate_audio_track_menu(self, menu: QMenu) -> None:
+        header = menu.addAction("Audio Track   B")
+        header.setEnabled(False)
+
+        audio_tracks = self.controller.audio_tracks
+        active_aid = self.controller.active_audio_id
+        group = QActionGroup(menu)
+        group.setExclusive(True)
+
+        disable_act = QAction("Disable Audio", menu)
+        disable_act.setCheckable(True)
+        disable_act.setChecked(active_aid is None and bool(audio_tracks))
+        disable_act.triggered.connect(lambda: self.controller.set_audio_track(None))
+        group.addAction(disable_act)
+        menu.addAction(disable_act)
+
+        if audio_tracks:
+            for track in audio_tracks:
+                tid = int(track["id"])
+                act = QAction(format_track_label(track), menu)
+                act.setCheckable(True)
+                act.setChecked(active_aid == tid)
+                act.triggered.connect(lambda _checked, track_id=tid: self.controller.set_audio_track(track_id))
+                group.addAction(act)
+                menu.addAction(act)
+        else:
+            empty_act = menu.addAction("No audio tracks detected")
+            empty_act.setEnabled(False)
+
+        menu.addSeparator()
+        delay_ms = self.controller.audio_delay_ms
+        delay_hdr = menu.addAction(f"Audio Sync Delay: {format_delay_ms(delay_ms)}")
+        delay_hdr.setEnabled(False)
+
+        minus_act = menu.addAction(f"Delay -{DELAY_STEP_MS} ms   J")
+        minus_act.triggered.connect(lambda: self.controller.adjust_audio_delay_ms(-DELAY_STEP_MS))
+        plus_act = menu.addAction(f"Delay +{DELAY_STEP_MS} ms   K")
+        plus_act.triggered.connect(lambda: self.controller.adjust_audio_delay_ms(DELAY_STEP_MS))
+        reset_act = menu.addAction("Reset Delay (0 ms)")
+        reset_act.setEnabled(delay_ms != 0)
+        reset_act.triggered.connect(lambda: self.controller.set_audio_delay_ms(0))
+
     def _build_bottom_more_menu(self) -> QMenu:
         menu = QMenu(self._owner_window or self)
+
+        delay_ms = self.controller.audio_delay_ms
+        audio_title = (
+            f"Audio Track ({format_delay_ms(delay_ms)})"
+            if delay_ms != 0
+            else "Audio Track"
+        )
+        audio_menu = menu.addMenu(audio_title)
+        self._populate_audio_track_menu(audio_menu)
+        menu.addSeparator()
 
         eq = self.controller.audio_equalizer
         if self.controller.audio_normalize and eq.enabled and not eq.is_flat:
@@ -2189,49 +2465,8 @@ class PlayerView(QWidget):
 
     def _show_audio_menu(self) -> None:
         menu = QMenu(self._owner_window or self)
-
-        header = menu.addAction("Audio Track   B")
-        header.setEnabled(False)
-
-        audio_tracks = self.controller.audio_tracks
-        active_aid = self.controller.active_audio_id
-        group = QActionGroup(menu)
-        group.setExclusive(True)
-
-        disable_act = QAction("Disable Audio", menu)
-        disable_act.setCheckable(True)
-        disable_act.setChecked(active_aid is None and bool(audio_tracks))
-        disable_act.triggered.connect(lambda: self.controller.set_audio_track(None))
-        group.addAction(disable_act)
-        menu.addAction(disable_act)
-
-        if audio_tracks:
-            for track in audio_tracks:
-                tid = int(track["id"])
-                act = QAction(format_track_label(track), menu)
-                act.setCheckable(True)
-                act.setChecked(active_aid == tid)
-                act.triggered.connect(lambda _checked, track_id=tid: self.controller.set_audio_track(track_id))
-                group.addAction(act)
-                menu.addAction(act)
-        else:
-            empty_act = menu.addAction("No audio tracks detected")
-            empty_act.setEnabled(False)
-
-        menu.addSeparator()
-        delay_ms = self.controller.audio_delay_ms
-        delay_hdr = menu.addAction(f"Audio Sync Delay: {format_delay_ms(delay_ms)}")
-        delay_hdr.setEnabled(False)
-
-        minus_act = menu.addAction(f"Delay -{DELAY_STEP_MS} ms   J")
-        minus_act.triggered.connect(lambda: self.controller.adjust_audio_delay_ms(-DELAY_STEP_MS))
-        plus_act = menu.addAction(f"Delay +{DELAY_STEP_MS} ms   K")
-        plus_act.triggered.connect(lambda: self.controller.adjust_audio_delay_ms(DELAY_STEP_MS))
-        reset_act = menu.addAction("Reset Delay (0 ms)")
-        reset_act.setEnabled(delay_ms != 0)
-        reset_act.triggered.connect(lambda: self.controller.set_audio_delay_ms(0))
-
-        self._exec_menu_above(self._audio_btn, menu)
+        self._populate_audio_track_menu(menu)
+        self._exec_menu_above(self._bottom_more_btn, menu)
 
     def _show_sub_menu(self) -> None:
         menu = QMenu(self._owner_window or self)
@@ -2393,6 +2628,9 @@ class PlayerView(QWidget):
     # Controller Signal Handlers
     # ------------------------------------------------------------------
     def _on_time_pos(self, pos: float) -> None:
+        if self._is_compact_pip:
+            # Skip hidden SeekSlider / time label / skip pill work while in compact PiP.
+            return
         self._update_skip_intro_pill(pos)
         if self._seeking:
             return
@@ -2421,13 +2659,13 @@ class PlayerView(QWidget):
             self._mini_pip_play_btn.set_icon_kind("play" if paused else "pause")
         if paused:
             self.save_current_progress()
-            if not self._in_mini_pip:
+            if not self._is_compact_pip:
                 self.show_overlays()
                 self._auto_hide_timer.stop()
         else:
-            if (self._is_active_view or self._in_mini_pip) and self.controller.current_path:
+            if (self._is_active_view or self._is_compact_pip) and self.controller.current_path:
                 self._save_timer.start()
-            if not self._in_mini_pip:
+            if not self._is_compact_pip:
                 self._restart_auto_hide()
 
     def _on_eof_reached(self) -> None:
@@ -2465,28 +2703,63 @@ class PlayerView(QWidget):
         self._update_bottom_more_badge()
 
     def _update_aspect_button(self) -> None:
+        if self._aspect_cycle_btn is not None:
+            mode = self.controller.view_mode
+            mode_icons = {
+                "Fit to Screen": "aspect_fit",
+                "Stretch": "aspect_stretch",
+                "Crop": "aspect_crop",
+                "100%": "aspect_100",
+            }
+            icon_kind = mode_icons.get(mode)
+            if icon_kind is not None:
+                self._aspect_cycle_btn.setProperty("aspectLabel", "")
+                self._aspect_cycle_btn.set_icon_kind(icon_kind)
+                self._aspect_cycle_btn.setFixedSize(40 if icon_kind == "aspect_100" else 30, 28)
+                self._aspect_cycle_btn.setToolTip(f"Aspect Ratio: {mode} (click to cycle)")
+            else:
+                self._aspect_cycle_btn.setProperty("aspectLabel", mode)
+                self._aspect_cycle_btn.set_icon_kind("aspect_text")
+                fm = QFontMetrics(self._aspect_cycle_btn.font())
+                btn_w = max(38, fm.horizontalAdvance(mode) + 12)
+                self._aspect_cycle_btn.setFixedSize(btn_w, 28)
+                self._aspect_cycle_btn.setToolTip(
+                    f"Aspect Ratio: {mode} (click to reset to Fit to Screen)"
+                )
+            is_non_default = mode != VIEW_MODES[0][0]
+            self._aspect_cycle_btn.setProperty("activeState", is_non_default)
+            _repolish(self._aspect_cycle_btn)
+            self._aspect_cycle_btn.update()
         self._update_bottom_more_badge()
 
     def _on_video_adjustments_changed(self, _adj: VideoAdjustments) -> None:
         self._update_pic_button()
 
     def _update_pic_button(self) -> None:
+        adj = self.controller.video_adjustments
+        night_on = bool(adj.is_night_mode)
+        if self._night_mode_btn is not None:
+            self._night_mode_btn.blockSignals(True)
+            self._night_mode_btn.setChecked(night_on)
+            self._night_mode_btn.blockSignals(False)
+            self._night_mode_btn.setProperty("activeState", night_on)
+            state_lbl = "On" if night_on else "Off"
+            self._night_mode_btn.setToolTip(f"Picture Night Mode: {state_lbl}")
+            _repolish(self._night_mode_btn)
+        if self._video_popup is not None:
+            self._video_popup.set_adjustments(adj, emit_signal=False)
         self._update_bottom_more_badge()
 
     def _on_audio_equalizer_changed(self, _eq: AudioEqualizer) -> None:
         self._update_eq_button()
 
     def _update_eq_button(self) -> None:
+        if self._eq_popup is not None:
+            self._eq_popup.set_normalize(bool(self.controller.audio_normalize), emit_signal=False)
         self._update_bottom_more_badge()
 
     def _update_audio_button(self) -> None:
-        if self._audio_btn is None:
-            return
-        delay = self.controller.audio_delay_ms
-        has_delay = delay != 0
-        self._audio_btn.setText(f"Audio ▾" if not has_delay else f"A {delay:+d}ms")
-        self._audio_btn.setProperty("warnState", has_delay)
-        _repolish(self._audio_btn)
+        self._update_bottom_more_badge()
 
     def _on_tracks_changed(self, _audio: list, _subs: list) -> None:
         self._update_audio_button()
@@ -2533,6 +2806,8 @@ class PlayerView(QWidget):
     def _on_file_loaded(self) -> None:
         self.surface.disable_embedded_input()
         QTimer.singleShot(150, self.surface.disable_embedded_input)
+        self._update_pic_button()
+        self._update_aspect_button()
         self.sync_overlay_geometry()
         self.show_overlays()
 
@@ -2540,12 +2815,15 @@ class PlayerView(QWidget):
         self.save_current_progress()
         self._save_timer.stop()
         self._cursor_timer.stop()
+        self._pip_hover_timer.stop()
+        self._pip_resize_timer.stop()
         self._auto_hide_timer.stop()
         self._mini_pip_hide_timer.stop()
         self.surface.cancel_pending_click()
         self._screen_locked = False
         self._in_mini_pip = False
         self.hide_speed_hold_pill()
+        self.hide_center_osd_pill()
         self.hide_skip_intro_pill()
         self.hide_stats_overlay()
         self.hide_overlays(force=True)
@@ -2560,6 +2838,7 @@ class PlayerView(QWidget):
             self._eq_popup,
             self._sleep_popup,
             self._speed_pill,
+            self._center_osd_pill,
             self._skip_intro_pill,
             self._stats_overlay,
         ):

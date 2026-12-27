@@ -10,7 +10,7 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -31,9 +31,7 @@ from send2trash import send2trash
 from src.config import APP_NAME, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, get_app_icon_path
 from src.database.db import LibraryDatabase
 from src.library.models import (
-    DEFAULT_SKIP_INTRO_SECONDS,
     REMEMBER_FOLDER_PREFS_SETTING_KEY,
-    SKIP_INTRO_SECONDS_SETTING_KEY,
     FolderRecord,
     VideoRecord,
     format_display_filename,
@@ -55,6 +53,17 @@ from src.player.adjustments import (
     save_video_adjustments,
 )
 from src.player.mpv_widget import DELAY_STEP_MS, LOOP_FOLDER, LOOP_OFF, LOOP_SINGLE, SPEED_STEP
+from src.player.pip_window import (
+    PIP_CLAMP_MARGIN,
+    PIP_DEFAULT_HEIGHT,
+    PIP_DEFAULT_MARGIN,
+    PIP_DEFAULT_WIDTH,
+    PIP_MAX_WIDTH_RATIO,
+    PIP_MIN_WIDTH,
+    PipWindow,
+    clamp_rect_within_bounds,
+    compute_pip_size_for_width,
+)
 from src.player.player_view import PlayerView
 from src.player.smtc import (
     MEDIA_ACTION_DEBOUNCE_SEC,
@@ -121,14 +130,14 @@ _QT_MEDIA_KEY_MAP: dict[Qt.Key, str] = {
     Qt.Key.Key_MediaPrevious: "previous",
     Qt.Key.Key_MediaStop: "stop",
 }
-_PIP_DEFAULT_W = 480
-_PIP_DEFAULT_H = 270
-_PIP_MIN_W = 320
-_PIP_MIN_H = 180
-_MINI_PIP_W = 360
-_MINI_PIP_H = 203
-_MINI_PIP_MARGIN = 16
-_MINI_PIP_CLAMP_MARGIN = 8
+_MINI_PIP_W = PIP_DEFAULT_WIDTH
+_MINI_PIP_H = PIP_DEFAULT_HEIGHT
+_MINI_PIP_MARGIN = PIP_DEFAULT_MARGIN
+_MINI_PIP_CLAMP_MARGIN = PIP_CLAMP_MARGIN
+_PIP_DEFAULT_W = PIP_DEFAULT_WIDTH
+_PIP_DEFAULT_H = PIP_DEFAULT_HEIGHT
+_PIP_MIN_W = PIP_MIN_WIDTH
+_PIP_MIN_H = 146
 _NORMAL_MIN_W = 940
 _NORMAL_MIN_H = 560
 SPACE_HOLD_THRESHOLD_MS = 250
@@ -200,6 +209,7 @@ class MainWindow(QMainWindow):
         self._is_pip = False
         self._in_mini_pip = False
         self._mini_pip_pos: QPoint | None = None
+        self._auto_pip_size: QSize | None = None
         self._toggling_pip = False
         self._entering_auto_pip = False
         self._normal_window_flags = self.windowFlags()
@@ -210,7 +220,6 @@ class MainWindow(QMainWindow):
         self._background_audio_enabled = False
         self._auto_pip_on_minimize = True
         self._remember_folder_prefs = True
-        self._skip_intro_seconds = DEFAULT_SKIP_INTRO_SECONDS
         self._was_minimized = False
         self._paused_for_minimize = False
 
@@ -294,6 +303,22 @@ class MainWindow(QMainWindow):
         self._load_player_defaults()
         self.player_view.attach_overlays(self)
 
+        self._pip_window = PipWindow(
+            self,
+            aspect_provider=lambda: self.player_view.controller.video_aspect_ratio,
+            interactive_widgets_provider=lambda: self.player_view.compact_pip_buttons,
+            max_width_provider=(
+                lambda: self._manual_pip_max_width() if self._is_pip else self._auto_pip_max_width()
+            ),
+        )
+        self._pip_window.geometry_changed.connect(self._on_auto_pip_window_geometry_changed)
+        self._pip_window.sizemove_started.connect(
+            lambda: self.player_view.set_pip_sizemove_active(True)
+        )
+        self._pip_window.sizemove_finished.connect(self._on_pip_sizemove_finished)
+        self._pip_window.live_rect_changed.connect(self.player_view.sync_pip_bar_position_fast)
+        self._pip_window.close_requested.connect(self._on_pip_window_close_requested)
+
         self._connect_views()
 
         self._setup_shortcuts()
@@ -317,20 +342,6 @@ class MainWindow(QMainWindow):
         self._auto_pip_on_minimize = self.db.get_setting(AUTO_PIP_ON_MINIMIZE_SETTING_KEY, "1") != "0"
         self._remember_folder_prefs = self.db.get_setting(REMEMBER_FOLDER_PREFS_SETTING_KEY, "1") != "0"
         try:
-            self._skip_intro_seconds = max(
-                5,
-                min(
-                    600,
-                    int(
-                        self.db.get_setting(
-                            SKIP_INTRO_SECONDS_SETTING_KEY, str(DEFAULT_SKIP_INTRO_SECONDS)
-                        )
-                    ),
-                ),
-            )
-        except ValueError:
-            self._skip_intro_seconds = DEFAULT_SKIP_INTRO_SECONDS
-        try:
             saved_vol = float(self.db.get_setting("volume", "100"))
         except ValueError:
             saved_vol = 100.0
@@ -346,7 +357,6 @@ class MainWindow(QMainWindow):
             video_adjustments=saved_video_adj,
             audio_equalizer=saved_eq,
             audio_normalize=saved_norm,
-            skip_intro_seconds=self._skip_intro_seconds,
         )
 
     def _schedule_volume_save(self, volume: float) -> None:
@@ -426,7 +436,6 @@ class MainWindow(QMainWindow):
         self.folder_view.rename_video_requested.connect(self.rename_video)
         self.folder_view.delete_video_requested.connect(self.delete_video_to_recycle_bin)
         self.folder_view.delete_videos_batch_requested.connect(self.delete_videos_to_recycle_bin)
-        self.folder_view.folder_skip_seconds_changed.connect(self._on_folder_skip_seconds_changed)
         self.folder_view.explorer_requested.connect(open_in_explorer)
 
         # Player View
@@ -748,8 +757,9 @@ class MainWindow(QMainWindow):
                 if self.player_view.is_screen_locked:
                     self.player_view.show_overlays()
                     return True
-                self.player_view.skip_intro()
-                self.player_view.show_overlays()
+                if self.player_view.skip_intro_pill_visible:
+                    self.player_view.skip_intro()
+                    self.player_view.show_overlays()
                 return True
         elif etype == QEvent.Type.KeyRelease and isinstance(event, QKeyEvent):
             if event.key() == Qt.Key.Key_Space and (self._space_pressed or self._space_hold_active):
@@ -853,14 +863,6 @@ class MainWindow(QMainWindow):
         if fid is not None and not self._space_hold_active:
             self.db.set_folder_speed(fid, speed)
 
-    def _on_folder_skip_seconds_changed(self, folder_id: int, seconds: object) -> None:
-        cur = self.player_view.controller.current_path
-        if not cur:
-            return
-        db_video = self.db.get_video_by_path(cur)
-        if db_video is not None and db_video.folder_id == int(folder_id):
-            self.player_view.set_folder_skip_seconds(int(seconds) if seconds is not None else None)
-
     def _on_library_changed(self) -> None:
         self.library_view.schedule_refresh()
         if self.folder_view.folder_id is not None:
@@ -953,6 +955,8 @@ class MainWindow(QMainWindow):
     def moveEvent(self, event) -> None:  # type: ignore[override]
         super().moveEvent(event)
         self._record_normal_geometry()
+        if self._in_mini_pip:
+            self._sync_player_view_geometry()
         self.player_view.sync_overlay_geometry()
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
@@ -992,8 +996,14 @@ class MainWindow(QMainWindow):
                     elif self.stack.currentIndex() == self.PAGE_PLAYER or self._in_mini_pip:
                         self._paused_for_minimize = True
                         self.player_view.controller.set_pause(True)
+                if self._in_mini_pip and self._pip_window.isVisible():
+                    self._pip_window.hide()
             elif not is_min and self._was_minimized:
                 self._was_minimized = False
+                if self._in_mini_pip and not self._pip_window.isVisible():
+                    self._pip_window.show()
+                    self._pip_window.sync_ownership(force_topmost=False)
+                    self._sync_player_view_geometry()
                 if self._paused_for_minimize:
                     self._paused_for_minimize = False
                     if (
@@ -1010,7 +1020,11 @@ class MainWindow(QMainWindow):
         elif event.type() == QEvent.Type.ActivationChange:
             if not self.isActiveWindow():
                 self._cancel_space_hold()
-                if not self.player_view.has_active_popup_or_overlay():
+                if (
+                    not self._in_mini_pip
+                    and not self._is_pip
+                    and not self.player_view.has_active_popup_or_overlay()
+                ):
                     self.player_view.hide_overlays()
             elif (
                 (self.stack.currentIndex() == self.PAGE_PLAYER or self._in_mini_pip)
@@ -1188,21 +1202,6 @@ class MainWindow(QMainWindow):
             self._remember_folder_prefs = (
                 self.db.get_setting(REMEMBER_FOLDER_PREFS_SETTING_KEY, "1") != "0"
             )
-            try:
-                self._skip_intro_seconds = max(
-                    5,
-                    min(
-                        600,
-                        int(
-                            self.db.get_setting(
-                                SKIP_INTRO_SECONDS_SETTING_KEY, str(DEFAULT_SKIP_INTRO_SECONDS)
-                            )
-                        ),
-                    ),
-                )
-            except ValueError:
-                self._skip_intro_seconds = DEFAULT_SKIP_INTRO_SECONDS
-            self.player_view.set_skip_intro_seconds(self._skip_intro_seconds)
             self.library_view.refresh()
 
     def open_subtitle_style_dialog(self) -> None:
@@ -1450,61 +1449,136 @@ class MainWindow(QMainWindow):
         if path:
             self.play_file(path)
 
+    def _auto_pip_max_width(self) -> int:
+        host_w = max(PIP_MIN_WIDTH, self._central_host.width())
+        return max(PIP_MIN_WIDTH, int(round(host_w * PIP_MAX_WIDTH_RATIO)))
+
+    def _manual_pip_max_width(self) -> int:
+        screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        if screen is not None:
+            return max(PIP_MIN_WIDTH, int(round(screen.availableGeometry().width() * PIP_MAX_WIDTH_RATIO)))
+        return 1024
+
     def _compute_mini_pip_rect(self) -> QRect:
+        """Return Auto PiP rect in MainWindow client-local coords, clamped cleanly."""
         host_rect = self._central_host.rect()
-        host_w = max(_MINI_PIP_W, host_rect.width())
-        host_h = max(_MINI_PIP_H, host_rect.height())
-        mini_w = min(_MINI_PIP_W, max(320, host_w - _MINI_PIP_CLAMP_MARGIN * 2))
-        mini_h = min(_MINI_PIP_H, max(180, host_h - _MINI_PIP_CLAMP_MARGIN * 2))
+        host_w = max(PIP_MIN_WIDTH, host_rect.width())
+        host_h = max(146, host_rect.height())
+        aspect = self.player_view.controller.video_aspect_ratio
+        max_w = self._auto_pip_max_width()
+        desired_w = (
+            self._auto_pip_size.width()
+            if self._auto_pip_size is not None
+            else PIP_DEFAULT_WIDTH
+        )
+        mini_w, mini_h = compute_pip_size_for_width(desired_w, aspect, max_width=max_w)
         if self._mini_pip_pos is None:
             x = host_w - mini_w - _MINI_PIP_MARGIN
             y = host_h - mini_h - _MINI_PIP_MARGIN
         else:
             x = self._mini_pip_pos.x()
             y = self._mini_pip_pos.y()
-        x = max(_MINI_PIP_CLAMP_MARGIN, min(x, host_w - mini_w - _MINI_PIP_CLAMP_MARGIN))
-        y = max(_MINI_PIP_CLAMP_MARGIN, min(y, host_h - mini_h - _MINI_PIP_CLAMP_MARGIN))
-        return QRect(x, y, mini_w, mini_h)
+        return clamp_rect_within_bounds(
+            QRect(x, y, mini_w, mini_h),
+            QRect(0, 0, host_w, host_h),
+            margin=_MINI_PIP_CLAMP_MARGIN,
+        )
+
+    def _on_pip_sizemove_finished(self) -> None:
+        self._on_auto_pip_window_geometry_changed()
+        self.player_view.set_pip_sizemove_active(False)
+
+    def _on_auto_pip_window_geometry_changed(self) -> None:
+        if not self._pip_window.isVisible() or self._pip_window.in_native_sizemove:
+            return
+        geo = self._pip_window.geometry()
+        if self._is_pip:
+            self._last_pip_geometry = QRect(geo)
+        elif self._in_mini_pip:
+            host_origin = self._central_host.mapToGlobal(QPoint(0, 0))
+            self._mini_pip_pos = QPoint(geo.x() - host_origin.x(), geo.y() - host_origin.y())
+            self._auto_pip_size = geo.size()
+        self.player_view.sync_overlay_geometry()
+
+    def _on_pip_window_close_requested(self) -> None:
+        if self._is_pip:
+            self.set_pip_mode(False)
+            self.close()
+        else:
+            self._on_mini_pip_close()
 
     def _sync_player_view_geometry(self) -> None:
+        if self._pip_window.in_native_sizemove:
+            return
         if self._in_mini_pip:
-            target = self._compute_mini_pip_rect()
-            if self.player_view.geometry() != target:
-                self.player_view.setGeometry(target)
-            if self.player_view.isVisible():
-                self.player_view.raise_()
+            target_local = self._compute_mini_pip_rect()
+            host_origin = self._central_host.mapToGlobal(QPoint(0, 0))
+            target_global = QRect(host_origin + target_local.topLeft(), target_local.size())
+            self._pip_window.set_suppress_geometry_signal(True)
+            try:
+                if self._pip_window.geometry() != target_global:
+                    self._pip_window.setGeometry(target_global)
+            finally:
+                self._pip_window.set_suppress_geometry_signal(False)
+            self.player_view.sync_overlay_geometry()
+        elif self._is_pip:
+            self.player_view.sync_overlay_geometry()
         elif self.stack.currentIndex() == self.PAGE_PLAYER:
             full_rect = self._central_host.rect()
             if self.player_view.geometry() != full_rect:
                 self.player_view.setGeometry(full_rect)
+            self.player_view.sync_overlay_geometry()
 
     def _enter_mini_pip(self) -> None:
         self._in_mini_pip = True
+        self._pip_window.set_mode("auto")
+        self._pip_window.attach_player_view(self.player_view)
+        self.player_view.set_overlay_owner(self._pip_window)
         self.player_view.set_mini_pip_mode(True)
         self._sync_player_view_geometry()
-        if not self.player_view.isVisible():
-            self.player_view.show()
-        self.player_view.raise_()
+        if not self._pip_window.isVisible():
+            self._pip_window.show()
+        self._pip_window.sync_ownership(force_topmost=False)
+        self._pip_window.raise_()
         self.player_view.sync_overlay_geometry()
+        self.player_view.show_overlays()
+        self.player_view.raise_overlays()
 
     def _exit_mini_pip(self, *, hide_player: bool) -> None:
         was_mini = self._in_mini_pip
+        if was_mini and self._pip_window.isVisible():
+            self._auto_pip_size = self._pip_window.size()
+            host_origin = self._central_host.mapToGlobal(QPoint(0, 0))
+            self._mini_pip_pos = QPoint(
+                self._pip_window.x() - host_origin.x(),
+                self._pip_window.y() - host_origin.y(),
+            )
         self._in_mini_pip = False
+        if not self._is_pip:
+            if self._pip_window.isVisible():
+                self._pip_window.hide()
+            self._pip_window.detach_player_view(self.player_view, self._central_host)
+            self.player_view.set_overlay_owner(self)
         if was_mini or self.player_view.is_mini_pip_mode:
             self.player_view.set_mini_pip_mode(False)
-        if hide_player:
+        if hide_player and not self._is_pip:
             self.player_view.set_active(False)
             self.player_view.hide()
 
     def _on_mini_pip_drag(self, dx: int, dy: int) -> None:
+        if self._is_pip:
+            self._pip_window.move(self._pip_window.x() + dx, self._pip_window.y() + dy)
+            self._last_pip_geometry = self._pip_window.geometry()
+            self.player_view.sync_overlay_geometry()
+            return
         if not self._in_mini_pip:
             return
         cur = self._compute_mini_pip_rect()
         self._mini_pip_pos = QPoint(cur.x() + dx, cur.y() + dy)
         clamped = self._compute_mini_pip_rect()
         self._mini_pip_pos = clamped.topLeft()
-        self.player_view.setGeometry(clamped)
-        self.player_view.raise_()
+        self._sync_player_view_geometry()
+        self._pip_window.sync_ownership(force_topmost=False)
         self.player_view.sync_overlay_geometry()
 
     def _on_mini_pip_close(self) -> None:
@@ -1562,6 +1636,9 @@ class MainWindow(QMainWindow):
 
     def show_player_view(self) -> None:
         if self.player_view.controller.current_path is None:
+            return
+        if self._is_pip:
+            self.set_pip_mode(False)
             return
         cur = self.stack.currentIndex()
         if cur != self.PAGE_PLAYER:
@@ -1696,9 +1773,7 @@ class MainWindow(QMainWindow):
         pref_audio_lang: str | None = None
         pref_sub_lang: str | None = None
         pref_speed: float | None = None
-        folder_skip_seconds: int | None = None
         if db_video is not None:
-            folder_skip_seconds = self.db.get_folder_skip_seconds(db_video.folder_id)
             if self._remember_folder_prefs:
                 pref_audio_lang, pref_sub_lang, pref_speed = self.db.get_folder_playback_prefs(
                     db_video.folder_id
@@ -1716,7 +1791,6 @@ class MainWindow(QMainWindow):
         self._paused_for_minimize = False
         self._set_player_shortcuts_enabled(True)
         self.player_view.set_active(True)
-        self.player_view.set_folder_skip_seconds(folder_skip_seconds)
         self.player_view.load_file(
             path,
             start_seconds=start_seconds,
@@ -1862,13 +1936,7 @@ class MainWindow(QMainWindow):
                 or not self._auto_pip_on_minimize
             ):
                 return
-            self._was_minimized = False
             self._paused_for_minimize = False
-            self._toggling_pip = True
-            try:
-                self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
-            finally:
-                self._toggling_pip = False
             self.set_pip_mode(True, pre_maximized=was_maximized, pre_geometry=pre_geo)
         finally:
             self._entering_auto_pip = False
@@ -1883,14 +1951,16 @@ class MainWindow(QMainWindow):
         pre_maximized: bool | None = None,
         pre_geometry: QRect | None = None,
     ) -> None:
+        """Toggle Manual topmost PiP using the EXACT same standalone PipWindow as Auto PiP."""
         enabled = bool(enabled)
         if enabled == self._is_pip:
             return
         if enabled:
             if self.player_view.controller.current_path is None:
                 return
-            if self._in_mini_pip or self.stack.currentIndex() != self.PAGE_PLAYER:
-                self.show_player_view()
+            if self._in_mini_pip:
+                self._in_mini_pip = False
+                self.player_view.set_mini_pip_mode(False)
             self.player_view.close_active_popup()
             self.player_view.hide_overlays(force=True)
             if self._is_fullscreen:
@@ -1898,76 +1968,73 @@ class MainWindow(QMainWindow):
                 self._is_fullscreen = False
                 self.player_view.set_fullscreen_state(False)
 
-            self._pre_pip_maximized = (
-                bool(pre_maximized) if pre_maximized is not None else self.isMaximized()
-            )
-            if pre_geometry is not None and pre_geometry.isValid():
-                self._pre_pip_geometry = QRect(pre_geometry)
-            else:
-                self._pre_pip_geometry = (
-                    self.normalGeometry() if self._pre_pip_maximized else self.geometry()
+            aspect = self.player_view.controller.video_aspect_ratio
+            max_w = self._manual_pip_max_width()
+            target_geo = self._last_pip_geometry
+            if target_geo is None:
+                pip_w, pip_h = compute_pip_size_for_width(
+                    PIP_DEFAULT_WIDTH, aspect, max_width=max_w
                 )
-            self._toggling_pip = True
-            try:
-                self._is_pip = True
-                self.setContentsMargins(4, 4, 4, 4)
-                self.setStyleSheet("QMainWindow { border: 1px solid #1E88E5; background-color: #0B0D11; }")
-                self.setMinimumSize(_PIP_MIN_W, _PIP_MIN_H)
-                self.setWindowFlags(
-                    self._normal_window_flags
-                    | Qt.WindowType.FramelessWindowHint
-                    | Qt.WindowType.WindowStaysOnTopHint
-                )
-                target_geo = self._last_pip_geometry
-                if target_geo is None:
-                    screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
-                    if screen is not None:
-                        avail = screen.availableGeometry()
-                        target_geo = QRect(
-                            avail.right() - _PIP_DEFAULT_W - 24,
-                            avail.bottom() - _PIP_DEFAULT_H - 24,
-                            _PIP_DEFAULT_W,
-                            _PIP_DEFAULT_H,
-                        )
-                    else:
-                        target_geo = QRect(100, 100, _PIP_DEFAULT_W, _PIP_DEFAULT_H)
-                self.setGeometry(target_geo)
-                if not self._app_icon.isNull():
-                    self.setWindowIcon(self._app_icon)
-                self.showNormal()
-                self.raise_()
-                self.activateWindow()
-            finally:
-                self._toggling_pip = False
-            self._sync_player_view_geometry()
-            self.player_view.set_pip_mode(True)
-            QTimer.singleShot(40, self.player_view.sync_overlay_geometry)
-            QTimer.singleShot(140, self.player_view.raise_overlays)
-        else:
-            self._last_pip_geometry = self.geometry()
-            self.player_view.hide_overlays(force=True)
-            self._toggling_pip = True
-            try:
-                self._is_pip = False
-                self.setContentsMargins(0, 0, 0, 0)
-                self.setStyleSheet("")
-                self.setMinimumSize(_NORMAL_MIN_W, _NORMAL_MIN_H)
-                self.setWindowFlags(self._normal_window_flags)
-                if self._pre_pip_geometry is not None:
-                    self.setGeometry(self._pre_pip_geometry)
-                if self._pre_pip_maximized:
-                    self.showMaximized()
+                screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+                if screen is not None:
+                    avail = screen.availableGeometry()
+                    target_geo = QRect(
+                        avail.right() - pip_w - 24,
+                        avail.bottom() - pip_h - 24,
+                        pip_w,
+                        pip_h,
+                    )
                 else:
-                    self.show()
-                if not self._app_icon.isNull():
-                    self.setWindowIcon(self._app_icon)
-                apply_dark_titlebar(int(self.winId()))
-                self.raise_()
-                self.activateWindow()
+                    target_geo = QRect(100, 100, pip_w, pip_h)
+            else:
+                pip_w, pip_h = compute_pip_size_for_width(
+                    target_geo.width(), aspect, max_width=max_w
+                )
+                target_geo = QRect(target_geo.x(), target_geo.y(), pip_w, pip_h)
+
+            self._is_pip = True
+            self._pip_window.set_suppress_geometry_signal(True)
+            try:
+                self._pip_window.attach_player_view(self.player_view)
+                self.player_view.set_overlay_owner(self._pip_window)
+                self._pip_window.setGeometry(target_geo)
+                if not self._pip_window.isVisible():
+                    self._pip_window.show()
+                self._pip_window.set_mode("manual")
+                self._pip_window.raise_()
+                self._pip_window.activateWindow()
             finally:
-                self._toggling_pip = False
-            self._sync_player_view_geometry()
+                self._pip_window.set_suppress_geometry_signal(False)
+
+            # Switch MainWindow cleanly to Library/return view without changing its window flags
+            self._set_player_shortcuts_enabled(False)
+            self.stack.setCurrentIndex(self._return_page if self._return_page != self.PAGE_PLAYER else self.PAGE_LIBRARY)
+            self.library_view.return_btn.setVisible(True)
+            self.player_view.set_pip_mode(True)
+            self.player_view.sync_overlay_geometry()
+            self.player_view.show_overlays()
+            self.player_view.raise_overlays()
+        else:
+            if self._pip_window.isVisible():
+                self._last_pip_geometry = QRect(self._pip_window.geometry())
+            self._is_pip = False
             self.player_view.set_pip_mode(False)
+            if self._pip_window.isVisible():
+                self._pip_window.hide()
+            self._pip_window.set_mode("auto")
+            self._pip_window.detach_player_view(self.player_view, self._central_host)
+            self.player_view.set_overlay_owner(self)
+            self.stack.setCurrentIndex(self.PAGE_PLAYER)
+            self._sync_player_view_geometry()
+            if not self.player_view.isVisible():
+                self.player_view.show()
+            self.player_view.raise_()
+            self.player_view.set_active(True)
+            self._set_player_shortcuts_enabled(True)
+            if self.isMinimized():
+                self.showNormal()
+            self.raise_()
+            self.activateWindow()
             QTimer.singleShot(40, self.player_view.sync_overlay_geometry)
             QTimer.singleShot(140, self.player_view.raise_overlays)
 
@@ -2090,6 +2157,7 @@ class MainWindow(QMainWindow):
         self._flush_eq_setting()
         self._smtc.close()
         self.player_view.shutdown()
+        self._pip_window.shutdown()
         self.scanner.shutdown()
         if self._ipc_server is not None:
             self._ipc_server.shutdown()

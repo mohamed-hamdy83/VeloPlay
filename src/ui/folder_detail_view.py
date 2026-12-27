@@ -8,7 +8,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
@@ -21,8 +20,6 @@ from PySide6.QtWidgets import (
 
 from src.database.db import LibraryDatabase
 from src.library.models import (
-    DEFAULT_SKIP_INTRO_SECONDS,
-    SKIP_INTRO_SECONDS_SETTING_KEY,
     VideoRecord,
     format_folder_name,
     format_total_duration_ms,
@@ -48,7 +45,6 @@ class FolderDetailView(QWidget):
     rename_video_requested = Signal(object)  # VideoRecord
     delete_video_requested = Signal(object)  # VideoRecord
     delete_videos_batch_requested = Signal(list)  # list[VideoRecord]
-    folder_skip_seconds_changed = Signal(int, object)  # folder_id, int|None
     explorer_requested = Signal(str)  # path
 
     def __init__(self, db: LibraryDatabase, parent: QWidget | None = None) -> None:
@@ -608,19 +604,6 @@ class FolderDetailView(QWidget):
         if folder is not None:
             self.explorer_requested.emit(folder.path)
 
-    def _effective_folder_skip_seconds(self, folder) -> tuple[int, bool]:
-        if folder.skip_seconds is not None:
-            return (int(folder.skip_seconds), True)
-        try:
-            default_val = int(
-                self._db.get_setting(
-                    SKIP_INTRO_SECONDS_SETTING_KEY, str(DEFAULT_SKIP_INTRO_SECONDS)
-                )
-            )
-        except ValueError:
-            default_val = DEFAULT_SKIP_INTRO_SECONDS
-        return (max(5, min(600, default_val)), False)
-
     def _build_more_menu(self) -> QMenu:
         menu = QMenu(self)
         folder = self._db.get_folder_by_id(self._folder_id) if self._folder_id is not None else None
@@ -629,13 +612,6 @@ class FolderDetailView(QWidget):
         act_select.setCheckable(True)
         act_select.setChecked(self._selection.selection_mode)
         act_select.triggered.connect(lambda checked: self.set_selection_mode(checked))
-
-        menu.addSeparator()
-        if folder is not None:
-            skip_val, is_custom = self._effective_folder_skip_seconds(folder)
-            suffix = "*" if is_custom else ""
-            act_skip = menu.addAction(f"Skip Intro Fallback Duration ({skip_val}s{suffix})…")
-            act_skip.triggered.connect(self._on_edit_skip_seconds)
 
         menu.addSeparator()
         if folder is not None:
@@ -657,23 +633,3 @@ class FolderDetailView(QWidget):
         pos.setX(pos.x() - hint.width())
         pos.setY(pos.y() + 6)
         menu.exec(pos)
-
-    def _on_edit_skip_seconds(self) -> None:
-        if self._folder_id is None:
-            return
-        folder = self._db.get_folder_by_id(self._folder_id)
-        if folder is None:
-            return
-        current, _is_custom = self._effective_folder_skip_seconds(folder)
-        val, ok = QInputDialog.getInt(
-            self,
-            "Folder Fallback Skip Duration",
-            "Jump forward duration (seconds) when Tab is pressed with no active intro window:",
-            value=max(5, min(600, current)),
-            minValue=5,
-            maxValue=600,
-        )
-        if ok:
-            self._db.set_folder_skip_seconds(folder.id, val)
-            self.folder_skip_seconds_changed.emit(folder.id, val)
-            self.refresh()

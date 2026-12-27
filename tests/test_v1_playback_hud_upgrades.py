@@ -271,7 +271,6 @@ def test_chapters_and_skip_intro(qtbot, tmp_path: Path) -> None:
     qtbot.addWidget(win)
     win.show()
     try:
-        assert win.player_view.skip_intro_seconds == DEFAULT_SKIP_INTRO_SECONDS
         win.db.register_external_video(str(mkv_path))
         win.play_file(str(mkv_path), start_seconds=0.0)
         _wait_until(
@@ -284,8 +283,10 @@ def test_chapters_and_skip_intro(qtbot, tmp_path: Path) -> None:
 
         chapters = win.player_view.controller.chapters
         assert [c["title"] for c in chapters] == ["Cold Open", "Opening Theme", "Act One"]
+        assert win.player_view._chapters_btn is not None
+        assert win.player_view._chapters_btn.text().startswith("Chapters (3)")
         top_menu = win.player_view._build_top_more_menu()
-        assert any(a.text().startswith("Chapters (3)") for a in top_menu.actions())
+        assert not any(a.text().startswith("Chapters") for a in top_menu.actions())
 
         # SeekSlider stores chapters and resolves title at hover time + tooltip
         slider = win.player_view._seek_slider
@@ -313,20 +314,13 @@ def test_chapters_and_skip_intro(qtbot, tmp_path: Path) -> None:
         qtbot.wait(80)
         assert win.player_view.controller.current_chapter == 1
 
-        # Settings edits skip_intro_seconds and Tab triggers jump
+        # Settings no longer exposes Skip Intro fallback duration spinbox
         dlg = SettingsDialog(db=win.db, parent=win)
         qtbot.addWidget(dlg)
-        dlg.skip_intro_spin.setValue(90)
-        dlg._save_and_accept()
-        assert win.db.get_setting(SKIP_INTRO_SECONDS_SETTING_KEY) == "90"
-
-        # Apply updated fallback setting to player_view (no permanent top-bar Skip +85s button)
+        assert not hasattr(dlg, "skip_intro_spin")
         assert not hasattr(win.player_view, "_skip_intro_btn") or win.player_view._skip_intro_btn is None
-        win.player_view.set_skip_intro_seconds(90)
-        assert win.player_view.skip_intro_seconds == 90
-        assert win.player_view.effective_skip_seconds == 90
 
-        # Ensure playback is outside the "Opening Theme" chapter window before testing fallback Tab
+        # Outside a labeled chapter window, Tab does NOT perform a manual fallback jump
         win.player_view.controller.seek_chapter(2, show_osd=False)
         win.player_view._update_skip_intro_pill(4.5)
         assert not win.player_view.skip_intro_pill_visible
@@ -336,10 +330,9 @@ def test_chapters_and_skip_intro(qtbot, tmp_path: Path) -> None:
         win.player_view.controller.seek_relative = lambda s: called_seeks.append(float(s))
         try:
             _send_key(win.player_view.surface, QEvent.Type.KeyPress, Qt.Key.Key_Tab)
-            assert called_seeks == [90.0]
-            # Direct call also falls back when no intro window is active
+            assert called_seeks == []
             win.player_view.skip_intro()
-            assert called_seeks == [90.0, 90.0]
+            assert called_seeks == []
         finally:
             win.player_view.controller.seek_relative = orig_seek_rel
     finally:

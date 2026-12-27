@@ -515,6 +515,10 @@ class VectorIconButton(QPushButton):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
+    @property
+    def icon_kind(self) -> str:
+        return self._icon_kind
+
     def set_icon_kind(self, icon_kind: str) -> None:
         if self._icon_kind != icon_kind:
             self._icon_kind = icon_kind
@@ -524,7 +528,8 @@ class VectorIconButton(QPushButton):
         super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        color = QColor("#FFFFFF") if self.objectName() == "playBtn" else (
+        is_active = bool(self.isChecked() or self.property("activeState"))
+        color = QColor("#FFFFFF") if (self.objectName() == "playBtn" or is_active) else (
             QColor(TEXT_PRIMARY) if self.isEnabled() else QColor(TEXT_MUTED)
         )
         cx = self.width() / 2.0
@@ -582,6 +587,77 @@ class VectorIconButton(QPushButton):
                 p.setPen(xpen)
                 p.drawLine(QPointF(cx + 3.0, cy - 3.0), QPointF(cx + 7.2, cy + 3.0))
                 p.drawLine(QPointF(cx + 7.2, cy - 3.0), QPointF(cx + 3.0, cy + 3.0))
+        elif kind == "moon":
+            from PySide6.QtGui import QPainterPath  # noqa: PLC0415
+
+            outer_path = QPainterPath()
+            outer_path.addEllipse(QPointF(cx - 0.5, cy), 6.2, 6.2)
+            inner_path = QPainterPath()
+            inner_path.addEllipse(QPointF(cx + 2.6, cy - 2.0), 5.2, 5.2)
+            crescent = outer_path.subtracted(inner_path)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(color)
+            p.drawPath(crescent)
+        elif kind == "aspect_fit":
+            # Outer rounded monitor frame with a smaller centered video box showing fit margins
+            pen = QPen(color, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(cx - 8.2, cy - 5.5, 16.4, 11.0), 1.8, 1.8)
+            fill = QColor(color)
+            fill.setAlpha(60)
+            p.setPen(QPen(color, 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(fill)
+            p.drawRoundedRect(QRectF(cx - 4.4, cy - 2.9, 8.8, 5.8), 0.8, 0.8)
+        elif kind == "aspect_stretch":
+            # Monitor frame with bold outward double-arrows pressing toward the left/right edges
+            pen = QPen(color, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(cx - 8.2, cy - 5.5, 16.4, 11.0), 1.8, 1.8)
+            arrow_pen = QPen(color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(arrow_pen)
+            p.drawLine(QPointF(cx - 5.4, cy), QPointF(cx + 5.4, cy))
+            p.drawPolyline(QPolygonF([QPointF(cx - 3.0, cy - 2.5), QPointF(cx - 5.6, cy), QPointF(cx - 3.0, cy + 2.5)]))
+            p.drawPolyline(QPolygonF([QPointF(cx + 3.0, cy - 2.5), QPointF(cx + 5.6, cy), QPointF(cx + 3.0, cy + 2.5)]))
+        elif kind == "aspect_crop":
+            # Interlocking crop-corner L-brackets with extending corner tails
+            pen = QPen(color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPolyline(QPolygonF([QPointF(cx - 4.2, cy - 7.0), QPointF(cx - 4.2, cy + 4.2), QPointF(cx + 7.0, cy + 4.2)]))
+            p.drawPolyline(QPolygonF([QPointF(cx - 7.0, cy - 4.2), QPointF(cx + 4.2, cy - 4.2), QPointF(cx + 4.2, cy + 7.0)]))
+        elif kind == "aspect_100":
+            # Crisp bold "100%" badge glyph styled to match the control bar height
+            from PySide6.QtGui import QFont  # noqa: PLC0415
+
+            font = QFont("Segoe UI", 8)
+            font.setBold(True)
+            p.setFont(font)
+            p.setPen(color)
+            p.drawText(QRectF(0.0, 0.0, float(self.width()), float(self.height())), Qt.AlignmentFlag.AlignCenter, "100%")
+        elif kind == "aspect_text":
+            # Compact fixed manual ratio label (e.g. "16:9", "4:3")
+            from PySide6.QtGui import QFont  # noqa: PLC0415
+
+            ratio_text = str(self.property("aspectLabel") or "")
+            font = QFont("Segoe UI", 8)
+            font.setBold(True)
+            p.setFont(font)
+            p.setPen(color)
+            p.drawText(QRectF(0.0, 0.0, float(self.width()), float(self.height())), Qt.AlignmentFlag.AlignCenter, ratio_text)
+        elif kind == "aspect_ratio":
+            pen = QPen(color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            # Horizontal frame distinct from the four-corner fullscreen brackets
+            p.drawRoundedRect(QRectF(cx - 7.5, cy - 5.2, 15.0, 10.4), 1.8, 1.8)
+            # Inner ratio side bars / scaling ticks
+            bar_pen = QPen(color, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p.setPen(bar_pen)
+            p.drawLine(QPointF(cx - 4.4, cy - 2.2), QPointF(cx - 4.4, cy + 2.2))
+            p.drawLine(QPointF(cx + 4.4, cy - 2.2), QPointF(cx + 4.4, cy + 2.2))
+            p.drawLine(QPointF(cx - 2.3, cy), QPointF(cx + 2.3, cy))
         elif kind == "fullscreen":
             pen = QPen(color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
             p.setPen(pen)

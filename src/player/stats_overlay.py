@@ -103,6 +103,16 @@ class SpeedHoldPill(QWidget):
             self.show()
         self.raise_above_owner()
 
+    def show_centered(self, surface: QWidget) -> None:
+        self.adjustSize()
+        tl = surface.mapToGlobal(QPoint(0, 0))
+        x = tl.x() + (surface.width() - self.width()) // 2
+        y = tl.y() + (surface.height() - self.height()) // 2
+        self.move(x, y)
+        if not self.isVisible():
+            self.show()
+        self.raise_above_owner()
+
     def raise_above_owner(self) -> None:
         if self._owner_window is not None:
             ensure_overlay_zorder(
