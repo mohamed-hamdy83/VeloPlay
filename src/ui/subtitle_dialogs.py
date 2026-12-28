@@ -8,6 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Slot
 from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QColorDialog,
     QComboBox,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
+    QStyle,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -130,8 +132,7 @@ class SettingsDialog(QDialog):
         icon_path = get_app_icon_path()
         if icon_path is not None:
             self.setWindowIcon(QIcon(str(icon_path)))
-        self.setMinimumWidth(520)
-        self.resize(540, 660)
+        self._initial_size_applied = False
         self._db = db
         self._on_open_subtitle_style = on_open_subtitle_style
         self._on_theme_changed = on_theme_changed
@@ -142,6 +143,7 @@ class SettingsDialog(QDialog):
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(16, 16, 16, 16)
         root_layout.setSpacing(12)
+        self._root_layout = root_layout
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -152,6 +154,8 @@ class SettingsDialog(QDialog):
         layout.setSpacing(12)
         scroll.setWidget(scroll_host)
         root_layout.addWidget(scroll, 1)
+        self._scroll = scroll
+        self._scroll_host = scroll_host
 
         # Appearance card (Theme & Accent live presets)
         app_card = QFrame()
@@ -386,6 +390,7 @@ class SettingsDialog(QDialog):
         port_layout.addLayout(port_btns)
         self.backup_status_lbl = QLabel("")
         self.backup_status_lbl.setObjectName("mutedLabel")
+        self.backup_status_lbl.setWordWrap(True)
         self.backup_status_lbl.setVisible(False)
         port_layout.addWidget(self.backup_status_lbl)
         layout.addWidget(port_card)
@@ -425,7 +430,75 @@ class SettingsDialog(QDialog):
         save_btn.clicked.connect(self._save_and_accept)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(save_btn)
+        self._btn_row = btn_row
         root_layout.addLayout(btn_row)
+
+        self._fit_initial_size()
+
+    def _available_screen_geometry(self):
+        parent = self.parentWidget()
+        screen = (
+            parent.screen()
+            if parent is not None and parent.screen() is not None
+            else self.screen()
+        )
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        return screen.availableGeometry() if screen is not None else None
+
+    def _fit_initial_size(self) -> None:
+        self.ensurePolished()
+        self._scroll_host.ensurePolished()
+        host_layout = self._scroll_host.layout()
+        if host_layout is not None:
+            host_layout.invalidate()
+            host_layout.activate()
+        self._root_layout.invalidate()
+        self._root_layout.activate()
+
+        host_hint = self._scroll_host.sizeHint()
+        host_min_hint = self._scroll_host.minimumSizeHint()
+        content_w = max(host_hint.width(), host_min_hint.width())
+        content_min_w = host_min_hint.width()
+        content_h = max(host_hint.height(), host_min_hint.height())
+
+        vsb = self._scroll.verticalScrollBar()
+        sb_extent = self._scroll.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)
+        sb_w = max(vsb.sizeHint().width(), sb_extent)
+        frame_w = 2 * self._scroll.frameWidth()
+        frame_h = 2 * self._scroll.frameWidth()
+
+        margins = self._root_layout.contentsMargins()
+        margin_w = margins.left() + margins.right()
+        margin_h = margins.top() + margins.bottom()
+        btn_hint = self._btn_row.sizeHint()
+
+        required_min_w = max(content_min_w + sb_w + frame_w, btn_hint.width()) + margin_w
+        ideal_w = max(content_w + sb_w + frame_w + 16, btn_hint.width()) + margin_w
+        ideal_h = (
+            content_h
+            + frame_h
+            + btn_hint.height()
+            + self._root_layout.spacing()
+            + margin_h
+            + 8
+        )
+
+        avail = self._available_screen_geometry()
+        if avail is not None and avail.isValid():
+            max_w = max(320, avail.width() - 32)
+            max_h = max(320, avail.height() - 64)
+            target_h_cap = max(min(680, max_h), min(max_h, int(avail.height() * 0.82)))
+            min_w = min(required_min_w, max_w)
+            target_w = min(max(ideal_w, min_w), max_w)
+            target_h = min(max(ideal_h, min(520, max_h)), target_h_cap)
+        else:
+            min_w = required_min_w
+            target_w = max(ideal_w, min_w)
+            target_h = min(max(ideal_h, 520), 780)
+
+        self.setMinimumWidth(min_w)
+        self.resize(target_w, target_h)
 
     def _emit_live_theme(self) -> None:
         if self._on_theme_changed is not None:
@@ -495,6 +568,9 @@ class SettingsDialog(QDialog):
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
+        if not self._initial_size_applied:
+            self._initial_size_applied = True
+            self._fit_initial_size()
         apply_dark_titlebar(int(self.winId()))
 
     def _reload_hidden_folders(self) -> None:

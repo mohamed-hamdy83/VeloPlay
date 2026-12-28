@@ -13,8 +13,9 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QKeySequence
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QScrollArea
 
 from src.config import (
     APP_VERSION,
@@ -320,5 +321,61 @@ def test_github_update_checker_semver_and_mocked_responses(qtbot, tmp_path: Path
             dlg._save_and_accept()
         assert load_theme_settings(db) == ("amoled", "emerald")
         assert db.get_setting(CHECK_UPDATES_SETTING_KEY) == "0"
+    finally:
+        db.close()
+
+
+def test_settings_dialog_opens_without_horizontal_clipping(qtbot, tmp_path: Path) -> None:
+    db = LibraryDatabase(db_path=tmp_path / "settings_size.db")
+    try:
+        with patch("src.config.is_portable_mode", return_value=True):
+            dlg = SettingsDialog(
+                db=db,
+                on_open_subtitle_style=lambda: None,
+                on_theme_changed=lambda _t, _a: None,
+                on_open_shortcuts=lambda: None,
+                on_check_updates=lambda: None,
+            )
+            qtbot.addWidget(dlg)
+            dlg.show()
+            QApplication.processEvents()
+
+            scroll = dlg.findChild(QScrollArea)
+            assert scroll is not None
+            assert scroll.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+
+            host = scroll.widget()
+            assert host is not None
+            viewport = scroll.viewport()
+            vsb = scroll.verticalScrollBar()
+
+            # Inner content must fit inside the viewport on initial open (before any manual resize).
+            assert viewport.width() >= host.minimumSizeHint().width()
+            assert viewport.width() >= host.width()
+            if vsb.isVisible():
+                assert scroll.width() >= host.minimumSizeHint().width() + vsb.width()
+
+            # Right-edge action widgets must not extend past the viewport right boundary.
+            for widget in (
+                dlg.show_key_btn,
+                dlg.shortcuts_btn,
+                dlg.portable_badge,
+                dlg.check_updates_btn,
+            ):
+                right_x = widget.mapTo(viewport, QPoint(widget.width() - 1, 0)).x()
+                assert right_x < viewport.width(), (
+                    f"{widget!r} right edge {right_x} clipped by viewport width {viewport.width()}"
+                )
+
+            # Dialog must remain manually resizable and fit within available screen geometry.
+            assert dlg.minimumWidth() < dlg.maximumWidth()
+            assert dlg.minimumHeight() < dlg.maximumHeight()
+            screen = dlg.screen() or QApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                assert dlg.width() <= avail.width()
+                assert dlg.height() <= avail.height()
+
+            dlg.close()
     finally:
         db.close()

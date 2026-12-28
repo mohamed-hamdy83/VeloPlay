@@ -1,0 +1,57 @@
+VeloPlay — Third-Party Notices and License Summary
+===================================================
+
+VeloPlay itself (source code, UI, and assets authored for VeloPlay) is
+licensed under the MIT License. See LICENSE in this folder for full terms.
+
+Copyright (c) 2026 Mohamed Hamdy Hawas
+
+This distribution bundles third-party software under their own respective
+licenses, listed below.
+
+-------------------------------------------------------------------------------
+1. FFmpeg & ffprobe  (bin/ffmpeg.exe, bin/ffprobe.exe)
+-------------------------------------------------------------------------------
+Version:  9.1-essentials_build-www.gyan.dev
+Source:   https://ffmpeg.org/  |  https://www.gyan.dev/ffmpeg/builds/
+License:  GNU General Public License v3.0 or later (GPLv3+)
+
+The bundled FFmpeg/ffprobe binaries are built with `--enable-gpl` and
+`--enable-version3` (without `--enable-nonfree`), which places them under the
+terms of the GPLv3+.
+Full license text: https://www.gnu.org/licenses/gpl-3.0.html
+
+-------------------------------------------------------------------------------
+2. mpv / libmpv  (bin/libmpv-2.dll)
+-------------------------------------------------------------------------------
+Version:  v0.42.0-269-gafd386480 (Copyright (c) 2000-2026 mpv/MPlayer/mplayer2 projects)
+Source:   https://mpv.io/
+License:  Check exact build configuration (commonly GPLv2+/GPLv3+ or LGPLv2.1+)
+
+No separate license or README file accompanied the local `bin/libmpv-2.dll`
+binary in the build workspace. Depending on how `libmpv-2.dll` was compiled
+(GPL vs. LGPL options), redistributing it carries the corresponding license
+and source-offer obligations.
+
+-------------------------------------------------------------------------------
+3. PySide6 (Qt for Python)
+-------------------------------------------------------------------------------
+Source:   https://doc.qt.io/qtforpython-6/
+License:  LGPLv3 / GPLv3 (Qt Company Ltd. and contributors)
+
+-------------------------------------------------------------------------------
+4. Python Runtime & Packages
+-------------------------------------------------------------------------------
+- Python (https://www.python.org/) — PSF License
+- python-mpv (https://github.com/jaseg/python-mpv) — GPL-2.0+ / LGPL-2.1+
+- requests (https://requests.readthedocs.io/) — Apache License 2.0
+- send2trash (https://github.com/arsenetar/send2trash) — BSD-3-Clause
+- winrt-Windows.Media / winrt-Windows.Media.Playback — MIT License
+
+-------------------------------------------------------------------------------
+Note on Redistribution
+-------------------------------------------------------------------------------
+Because the bundled FFmpeg/ffprobe binaries are licensed under GPLv3+ (and
+prebuilt libmpv-2.dll builds are commonly GPL-licensed), redistributing this
+package carries GPL notice and source-code offer obligations for those
+components, even though VeloPlay's own source code is MIT-licensed.
