@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.config import APP_NAME, APP_VERSION  # noqa: E402
+from src.config import APP_NAME, APP_VERSION, GITHUB_REPO_URL  # noqa: E402
 
 ENTRYPOINT = ROOT / "main.py"
 BIN_DIR = ROOT / "bin"
@@ -22,6 +22,9 @@ ASSETS_DIR = ROOT / "assets"
 ICON_PATH = ASSETS_DIR / "icon.ico"
 DIST_DIR = ROOT / "dist"
 DIST_APP_DIR = DIST_DIR / APP_NAME
+VELOPACK_DIR = DIST_DIR / "velopack"
+VELOPACK_PACK_ID = "VeloPlay"  # Permanent ID — never change after v1.1.0.
+VELOPACK_AUTHORS = "Mohamed Hamdy Hawas"
 INSTALLER_SCRIPT = ROOT / "installer" / "VeloPlay.iss"
 PORTABLE_ZIP_PATH = DIST_DIR / f"{APP_NAME}-{APP_VERSION}-Portable-win64.zip"
 SETUP_EXE_PATH = DIST_DIR / f"{APP_NAME}-Setup-{APP_VERSION}.exe"
@@ -48,13 +51,14 @@ DOC_FILES = (
 
 # Paths/extensions that must NEVER appear inside dist/VeloPlay or release archives.
 FORBIDDEN_DIR_NAMES = frozenset({"docs", "tests", "data", ".git", ".pytest_cache"})
-FORBIDDEN_FILE_NAMES = frozenset({"portable.flag", "portable.txt"})
+FORBIDDEN_FILE_NAMES = frozenset({"portable.flag", "portable.txt", "setup.exe", "update.exe"})
 FORBIDDEN_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3", ".log"})
 
 VIDEO_EXTENSIONS = (".mkv", ".mp4", ".avi", ".webm", ".mov", ".m4v", ".wmv")
 
 HIDDEN_IMPORTS = (
     "mpv",
+    "velopack",
     "winrt",
     "winrt.runtime",
     "winrt._winrt",
@@ -257,6 +261,13 @@ def _validate_bundle_dir(app_dir: Path) -> None:
         lines = "\n".join(f"  - {p}" for p in missing)
         raise FileNotFoundError(f"Built bundle is missing required files:\n{lines}")
 
+    velopack_dir = app_dir / "_internal" / "velopack"
+    velopack_ext = list(velopack_dir.glob("velopack*.pyd")) if velopack_dir.is_dir() else []
+    if not velopack_ext:
+        raise FileNotFoundError(
+            f"Bundled Velopack native extension missing under {velopack_dir}"
+        )
+
     forbidden_found: list[Path] = []
     for item in app_dir.rglob("*"):
         if not item.is_file():
@@ -441,6 +452,116 @@ def build_portable_zip(app_dir: Path, zip_path: Path) -> Path:
     return zip_path
 
 
+def find_vpk() -> Path | None:
+    """Locate Velopack CLI (vpk / vpk.exe) on PATH or in %USERPROFILE%\\.dotnet\\tools."""
+    on_path = shutil.which("vpk.exe") or shutil.which("vpk")
+    if on_path:
+        return Path(on_path)
+    candidates = (
+        Path.home() / ".dotnet" / "tools" / "vpk.exe",
+        Path.home() / ".dotnet" / "tools" / "vpk",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def build_vpk_download_command(
+    vpk_path: Path,
+    *,
+    repo_url: str = GITHUB_REPO_URL,
+    output_dir: Path = VELOPACK_DIR,
+) -> list[str]:
+    """Build the `vpk download github` command used to fetch the previous release for deltas."""
+    return [
+        str(vpk_path),
+        "download",
+        "github",
+        "--repoUrl",
+        repo_url,
+        "--outputDir",
+        str(output_dir),
+    ]
+
+
+def build_vpk_pack_command(
+    vpk_path: Path,
+    *,
+    pack_id: str = VELOPACK_PACK_ID,
+    pack_version: str = APP_VERSION,
+    pack_dir: Path = DIST_APP_DIR,
+    main_exe: str = f"{APP_NAME}.exe",
+    icon_path: Path = ICON_PATH,
+    pack_title: str = APP_NAME,
+    pack_authors: str = VELOPACK_AUTHORS,
+    output_dir: Path = VELOPACK_DIR,
+    release_notes: Path | None = None,
+    skip_velo_app_check: bool = False,
+) -> list[str]:
+    """Build the `vpk pack` command for Windows Velopack packaging."""
+    cmd = [
+        str(vpk_path),
+        "pack",
+        "--packId",
+        pack_id,
+        "--packVersion",
+        pack_version,
+        "--packDir",
+        str(pack_dir),
+        "--mainExe",
+        main_exe,
+        "--icon",
+        str(icon_path),
+        "--packTitle",
+        pack_title,
+        "--packAuthors",
+        pack_authors,
+        "--outputDir",
+        str(output_dir),
+        "--noPortable",
+    ]
+    if release_notes is not None:
+        cmd.extend(["--releaseNotes", str(release_notes)])
+    if skip_velo_app_check:
+        cmd.append("--skipVeloAppCheck")
+    return cmd
+
+
+def build_velopack_release(
+    vpk_path: Path,
+    *,
+    download_previous: bool = False,
+    release_notes: Path | None = None,
+    output_dir: Path = VELOPACK_DIR,
+    skip_velo_app_check: bool = False,
+) -> Path:
+    """Package dist/VeloPlay into dist/velopack using Velopack CLI."""
+    _validate_bundle_dir(DIST_APP_DIR)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if download_previous:
+        dl_cmd = build_vpk_download_command(vpk_path, output_dir=output_dir)
+        print("\nDownloading previous Velopack release for delta generation:")
+        print("  " + " ".join(dl_cmd))
+        dl_res = subprocess.run(dl_cmd, cwd=str(ROOT))
+        if dl_res.returncode != 0:
+            raise RuntimeError(f"vpk download github failed with exit code {dl_res.returncode}")
+
+    pack_cmd = build_vpk_pack_command(
+        vpk_path,
+        output_dir=output_dir,
+        release_notes=release_notes,
+        skip_velo_app_check=skip_velo_app_check,
+    )
+    print("\nRunning Velopack pack:")
+    print("  " + " ".join(pack_cmd))
+    pack_res = subprocess.run(pack_cmd, cwd=str(ROOT))
+    if pack_res.returncode != 0:
+        raise RuntimeError(f"vpk pack failed with exit code {pack_res.returncode}")
+    return output_dir
+
+
 def find_inno_setup() -> Path | None:
     """Locate Inno Setup compiler (ISCC.exe) on PATH or standard Windows install locations."""
     on_path = shutil.which("ISCC.exe") or shutil.which("iscc")
@@ -489,7 +610,28 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=f"Build & package {APP_NAME} v{APP_VERSION}")
     parser.add_argument("--skip-pyinstaller", action="store_true", help="Reuse existing dist/VeloPlay bundle")
     parser.add_argument("--skip-zip", action="store_true", help="Skip generating Portable ZIP")
-    parser.add_argument("--skip-installer", action="store_true", help="Skip compiling Inno Setup installer")
+    parser.add_argument("--skip-velopack", action="store_true", help="Skip running Velopack `vpk pack`")
+    parser.add_argument(
+        "--download-previous",
+        action="store_true",
+        help="Download previous GitHub release via `vpk download github` before packing so delta .nupkg files are generated (use for v1.1.1+)",
+    )
+    parser.add_argument(
+        "--release-notes",
+        type=Path,
+        default=None,
+        help="Optional Markdown file passed to `vpk pack --releaseNotes`",
+    )
+    parser.add_argument(
+        "--inno",
+        action="store_true",
+        help="Compile legacy Inno Setup installer (installer/VeloPlay.iss) if ISCC.exe is installed",
+    )
+    parser.add_argument(
+        "--skip-installer",
+        action="store_true",
+        help="Deprecated no-op (Inno Setup is skipped by default; use --inno to build it)",
+    )
     return parser.parse_args(argv)
 
 
@@ -529,19 +671,42 @@ def main(argv: list[str] | None = None) -> int:
         zip_path = build_portable_zip(DIST_APP_DIR, PORTABLE_ZIP_PATH)
         print(f"Portable ZIP ready: {zip_path} ({_file_size_mb(zip_path):.1f} MiB)")
 
-    if not args.skip_installer:
+    if not args.skip_velopack:
+        vpk = find_vpk()
+        if vpk is None:
+            print(
+                "\n[ERROR] Velopack CLI (vpk.exe) not found on PATH or in ~\\.dotnet\\tools.\n"
+                "  Install with: dotnet tool install -g vpk",
+                file=sys.stderr,
+            )
+            return 1
+        release_notes = args.release_notes
+        if release_notes is not None and not release_notes.is_file():
+            print(f"[ERROR] Release notes file not found: {release_notes}", file=sys.stderr)
+            return 1
+        vp_dir = build_velopack_release(
+            vpk,
+            download_previous=bool(args.download_previous),
+            release_notes=release_notes,
+            output_dir=VELOPACK_DIR,
+        )
+        print(f"\nVelopack artifacts ready in: {vp_dir}")
+        for item in sorted(vp_dir.iterdir()):
+            if item.is_file():
+                print(f"  - {item.name} ({_file_size_mb(item):.2f} MiB)")
+
+    if args.inno and not args.skip_installer:
         iscc = find_inno_setup()
         if iscc is None:
             print(
-                "\n[WARNING] Inno Setup (ISCC.exe) not found — skipping installer build.\n"
-                "  Install with: winget install JRSoftware.InnoSetup\n"
-                f"  Then run: .\\.venv\\Scripts\\python.exe build.py --skip-pyinstaller --skip-zip"
+                "\n[WARNING] Inno Setup (ISCC.exe) not found — skipping legacy installer build.\n"
+                "  Install with: winget install JRSoftware.InnoSetup"
             )
         elif not INSTALLER_SCRIPT.is_file():
             print(f"\n[WARNING] Installer script missing: {INSTALLER_SCRIPT}", file=sys.stderr)
         else:
             setup_path = build_installer(iscc, INSTALLER_SCRIPT)
-            print(f"Installer ready: {setup_path} ({_file_size_mb(setup_path):.1f} MiB)")
+            print(f"Legacy Inno Setup installer ready: {setup_path} ({_file_size_mb(setup_path):.1f} MiB)")
 
     return 0
 

@@ -174,6 +174,7 @@ class LibraryView(QWidget):
         self._visible_folders: list[FolderRecord] = []
         self._folder_cards_by_id: dict[int, FolderCard] = {}
         self._selection = SelectionState()
+        self._update_action_handler = None
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
@@ -605,7 +606,7 @@ class LibraryView(QWidget):
         update_info = getattr(self, "_available_update", None)
         if update_info is not None and getattr(update_info, "is_update_available", False):
             act_update = menu.addAction(f"Update Available (v{update_info.latest_version})…")
-            act_update.triggered.connect(lambda: self._open_update_url(update_info.release_url))
+            act_update.triggered.connect(lambda: self._trigger_update_action(update_info))
             menu.addSeparator()
 
         q_label = (
@@ -659,6 +660,16 @@ class LibraryView(QWidget):
     def set_available_update(self, info: object | None) -> None:
         self._available_update = info
         self._refresh_more_badge()
+
+    def set_update_action_handler(self, handler) -> None:
+        self._update_action_handler = handler
+
+    def _trigger_update_action(self, info: object) -> None:
+        handler = getattr(self, "_update_action_handler", None)
+        if handler is not None:
+            handler(info)
+            return
+        self._open_update_url(getattr(info, "release_url", ""))
 
     def _open_update_url(self, url: str) -> None:
         from PySide6.QtCore import QUrl  # noqa: PLC0415

@@ -99,6 +99,10 @@ from src.win32_utils import (
 
 log = logging.getLogger(__name__)
 
+# Keep strong references to any background update download QThread detached during
+# shutdown so Python/Qt never destroy a running thread (Velopack has no cancel token).
+_DETACHED_UPDATE_THREADS: set[object] = set()
+
 # Win32 WM_NCHITTEST constants for borderless PiP edge/corner resizing
 _WM_NCHITTEST = 0x0084
 _HTLEFT = 10
@@ -322,6 +326,10 @@ class MainWindow(QMainWindow):
         self._connect_views()
 
         self._update_worker = None
+        self._update_download_worker = None
+        self._update_progress_dialog = None
+        self._update_download_cancelled = False
+        self._startup_update_check_done = False
         self._update_startup_timer = QTimer(self)
         self._update_startup_timer.setSingleShot(True)
         self._update_startup_timer.timeout.connect(lambda: self.start_update_check(is_manual=False))
@@ -427,6 +435,7 @@ class MainWindow(QMainWindow):
         self.library_view.queue_requested.connect(self.open_watch_later_dialog)
         self.library_view.stats_requested.connect(self.open_stats_dialog)
         self.library_view.settings_requested.connect(self.open_settings_dialog)
+        self.library_view.set_update_action_handler(self._prompt_for_update)
         self.library_view.rescan_requested.connect(self.rescan_all_roots)
         self.library_view.open_file_requested.connect(self.open_file_dialog)
         self.library_view.return_to_player_requested.connect(self.show_player_view)
@@ -574,6 +583,8 @@ class MainWindow(QMainWindow):
     def _schedule_startup_update_check(self) -> None:
         from src.update_checker import CHECK_UPDATES_SETTING_KEY  # noqa: PLC0415
 
+        if self._startup_update_check_done:
+            return
         if self.db.get_setting(CHECK_UPDATES_SETTING_KEY, "1") == "0":
             return
         self._update_startup_timer.start(2500)
@@ -581,7 +592,19 @@ class MainWindow(QMainWindow):
     def start_update_check(self, *, is_manual: bool = False) -> None:
         from src.update_checker import UpdateCheckWorker  # noqa: PLC0415
 
+        if not is_manual:
+            if self._startup_update_check_done:
+                return
+            self._startup_update_check_done = True
         if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        if self._update_download_worker is not None and self._update_download_worker.isRunning():
+            if is_manual:
+                QMessageBox.information(
+                    self,
+                    "Check for Updates",
+                    "An update download is still finishing in the background. Please try again shortly.",
+                )
             return
         worker = UpdateCheckWorker(is_manual=is_manual, parent=self)
         worker.update_checked.connect(self._on_update_checked)
@@ -592,19 +615,7 @@ class MainWindow(QMainWindow):
         if info is not None and getattr(info, "is_update_available", False):
             self.library_view.set_available_update(info)
             if is_manual:
-                from PySide6.QtCore import QUrl  # noqa: PLC0415
-                from PySide6.QtGui import QDesktopServices  # noqa: PLC0415
-
-                reply = QMessageBox.information(
-                    self,
-                    "Update Available",
-                    f"VeloPlay v{info.latest_version} is available (current: v{info.current_version}).\n\n"
-                    "Open the release page in your browser?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.Yes,
-                )
-                if reply == QMessageBox.StandardButton.Yes:
-                    QDesktopServices.openUrl(QUrl(info.release_url))
+                self._prompt_for_update(info)
         elif is_manual:
             if info is None:
                 QMessageBox.information(
@@ -618,6 +629,164 @@ class MainWindow(QMainWindow):
                     "Up to Date",
                     f"You are running the latest version (v{info.current_version}).",
                 )
+
+    def _open_update_release_url(self, info: object) -> None:
+        from PySide6.QtCore import QUrl  # noqa: PLC0415
+        from PySide6.QtGui import QDesktopServices  # noqa: PLC0415
+
+        url = str(getattr(info, "release_url", "") or "").strip()
+        if url:
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _prompt_for_update(self, info: object) -> None:
+        can_in_app = bool(
+            getattr(info, "can_in_app_update", False)
+            and getattr(info, "velopack_update", None) is not None
+        )
+        latest = getattr(info, "latest_version", "")
+        current = getattr(info, "current_version", "")
+        if not can_in_app:
+            reply = QMessageBox.information(
+                self,
+                "Update Available",
+                f"VeloPlay v{latest} is available (current: v{current}).\n\n"
+                "Open the release page in your browser?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._open_update_release_url(info)
+            return
+
+        size_bytes = int(getattr(info, "package_size", 0) or 0)
+        size_line = (
+            f"\nDownload size: ~{size_bytes / (1024 * 1024):.1f} MiB"
+            if size_bytes > 0
+            else ""
+        )
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("Update Available")
+        box.setText(f"VeloPlay v{latest} is available (current: v{current}).{size_line}")
+        box.setInformativeText("Would you like to download and install this update now?")
+        download_btn = box.addButton(
+            "Download && Install", QMessageBox.ButtonRole.AcceptRole
+        )
+        notes_btn = box.addButton("Release Notes", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(download_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == download_btn:
+            self._start_update_download(info)
+        elif clicked == notes_btn:
+            self._open_update_release_url(info)
+
+    def _start_update_download(self, info: object) -> None:
+        from PySide6.QtWidgets import QProgressDialog  # noqa: PLC0415
+
+        from src.update_checker import UpdateDownloadWorker  # noqa: PLC0415
+
+        if self._update_download_worker is not None and self._update_download_worker.isRunning():
+            return
+
+        self._update_download_cancelled = False
+        latest = getattr(info, "latest_version", "")
+        dlg = QProgressDialog(
+            f"Downloading VeloPlay v{latest}…",
+            "Cancel",
+            0,
+            100,
+            self,
+        )
+        dlg.setWindowTitle("Updating VeloPlay")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setValue(0)
+        dlg.canceled.connect(self._on_update_download_cancelled)
+        self._update_progress_dialog = dlg
+        dlg.show()
+
+        worker = UpdateDownloadWorker(info, parent=self)  # type: ignore[arg-type]
+        worker.progress.connect(dlg.setValue)
+        worker.download_finished.connect(self._on_update_downloaded)
+        worker.finished.connect(lambda w=worker: self._on_update_download_worker_finished(w))
+        self._update_download_worker = worker
+        worker.start()
+
+    def _on_update_download_worker_finished(self, worker: object) -> None:
+        if self._update_download_worker is worker:
+            self._update_download_worker = None
+        if hasattr(worker, "deleteLater"):
+            worker.deleteLater()  # type: ignore[attr-defined]
+
+    def _on_update_download_cancelled(self) -> None:
+        # Velopack's download_updates has no cancellation token, so we hide the dialog
+        # and ignore completion rather than force-terminating the background QThread.
+        self._update_download_cancelled = True
+        if self._update_progress_dialog is not None:
+            self._update_progress_dialog.hide()
+
+    def _on_update_downloaded(self, success: bool, info: object, error_msg: str) -> None:
+        from src.update_checker import apply_velopack_update  # noqa: PLC0415
+
+        # Capture cancellation before close(): PySide6's QProgressDialog.close() emits
+        # `canceled` synchronously, which would otherwise flip our flag to True.
+        was_cancelled = self._update_download_cancelled
+        dlg = self._update_progress_dialog
+        self._update_progress_dialog = None
+        if dlg is not None:
+            dlg.blockSignals(True)
+            dlg.close()
+            dlg.deleteLater()
+        self._update_download_cancelled = False
+
+        if was_cancelled:
+            return
+
+        if not success:
+            reply = QMessageBox.warning(
+                self,
+                "Update Download Failed",
+                f"Could not download the update: {error_msg}\n\n"
+                "Open the release page in your browser instead?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._open_update_release_url(info)
+            return
+
+        latest = getattr(info, "latest_version", "")
+        reply = QMessageBox.question(
+            self,
+            "Restart to Update",
+            f"VeloPlay v{latest} has been downloaded and is ready to install.\n\n"
+            "Restart VeloPlay now to finish updating?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._flush_volume_setting()
+            self._flush_video_adj_setting()
+            self._flush_eq_setting()
+            self.player_view.save_current_progress()
+            dl_worker = self._update_download_worker
+            if dl_worker is not None and dl_worker.isRunning():
+                dl_worker.wait(500)
+            if not apply_velopack_update(info):  # type: ignore[arg-type]
+                fallback_reply = QMessageBox.warning(
+                    self,
+                    "Update Failed",
+                    "Could not launch the updater automatically.\n\n"
+                    "Open the release page in your browser instead?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if fallback_reply == QMessageBox.StandardButton.Yes:
+                    self._open_update_release_url(info)
 
     def _build_shortcut_handlers(self) -> dict[str, object]:
         c = self.player_view.controller
@@ -2263,8 +2432,28 @@ class MainWindow(QMainWindow):
         self._flush_eq_setting()
         self._smtc.close()
         self._update_startup_timer.stop()
+        if self._update_progress_dialog is not None:
+            self._update_progress_dialog.blockSignals(True)
+            self._update_progress_dialog.close()
+            self._update_progress_dialog.deleteLater()
+            self._update_progress_dialog = None
         if self._update_worker is not None and self._update_worker.isRunning():
             self._update_worker.wait(1000)
+        dl_worker = self._update_download_worker
+        if dl_worker is not None and dl_worker.isRunning():
+            try:
+                dl_worker.progress.disconnect()
+                dl_worker.download_finished.disconnect()
+            except Exception:
+                pass
+            if not dl_worker.wait(3000):
+                # Avoid destroying a running QThread (no cancellation token in Velopack).
+                _DETACHED_UPDATE_THREADS.add(dl_worker)
+                dl_worker.finished.connect(
+                    lambda w=dl_worker: _DETACHED_UPDATE_THREADS.discard(w)
+                )
+                dl_worker.setParent(None)
+                self._update_download_worker = None
         self.player_view.shutdown()
         self._pip_window.shutdown()
         self.scanner.shutdown()

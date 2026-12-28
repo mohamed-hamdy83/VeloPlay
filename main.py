@@ -6,28 +6,28 @@ import ctypes
 import logging
 import sys
 
-from src.config import register_bin_directory
-
-# Must run before any import of python-mpv or native DLL loading.
-register_bin_directory()
-
-from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtGui import QIcon  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
-
-from src.config import APP_NAME, get_app_icon_path  # noqa: E402
-from src.services.single_instance import (  # noqa: E402
-    SingleInstanceServer,
-    resolve_cli_video_arg,
-    send_to_running_instance,
-)
-from src.theme import APP_QSS  # noqa: E402
-from src.ui.main_window import MainWindow  # noqa: E402
-
 APP_USER_MODEL_ID = "VeloPlay.App.1"
 
 
 def main(argv: list[str] | None = None) -> int:
+    from src.config import register_bin_directory  # noqa: PLC0415
+
+    # Must run before any import of python-mpv or native DLL loading.
+    register_bin_directory()
+
+    from PySide6.QtCore import Qt  # noqa: PLC0415
+    from PySide6.QtGui import QIcon  # noqa: PLC0415
+    from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+    from src.config import APP_NAME, get_app_icon_path  # noqa: PLC0415
+    from src.services.single_instance import (  # noqa: PLC0415
+        SingleInstanceServer,
+        resolve_cli_video_arg,
+        send_to_running_instance,
+    )
+    from src.theme import APP_QSS  # noqa: PLC0415
+    from src.ui.main_window import MainWindow  # noqa: PLC0415
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -69,4 +69,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    import velopack
+
+    velopack.App().run()
     raise SystemExit(main())

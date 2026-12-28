@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 
 APP_NAME = "VeloPlay"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 GITHUB_REPO = "mohamed-hamdy83/VeloPlay"
+GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 
 VIDEO_EXTENSIONS = frozenset(
     {
