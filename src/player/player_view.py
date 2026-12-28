@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,7 @@ from src.player.mpv_widget import (
     MpvController,
     MpvSurface,
     format_delay_ms,
+    format_remaining_time,
     format_speed,
     format_time,
     format_track_label,
@@ -355,6 +357,7 @@ class PlayerView(QWidget):
         self._next_btn: VectorIconButton | None = None
         self._seek_slider: SeekSlider | None = None
         self._time_label: QLabel | None = None
+        self._remaining_time_label: QLabel | None = None
         self._speed_btn: QPushButton | None = None
         self._night_mode_btn: VectorIconButton | None = None
         self._aspect_cycle_btn: VectorIconButton | None = None
@@ -582,6 +585,7 @@ class PlayerView(QWidget):
         if self._skip_intro_pill is not None:
             self._skip_intro_pill.hide_pill()
         self.controller.seek_absolute(target_sec, exact=True)
+        self._update_time_labels(target_sec, self._duration)
         self.controller.show_osd(label, 900)
 
     def show_center_osd_pill(self, text: str, duration_ms: int = 1100) -> None:
@@ -817,6 +821,10 @@ class PlayerView(QWidget):
         time_label.setObjectName("timeLabel")
         time_label.setMinimumWidth(96)
 
+        remaining_time_label = QLabel("")
+        remaining_time_label.setObjectName("remainingTimeLabel")
+        remaining_time_label.setVisible(False)
+
         speed_btn = self._make_overlay_btn(
             "1.0x ▾",
             "Playback Speed (0.25x–4.0x, pitch corrected)\nShortcuts: [ / ] or - / +, = resets",
@@ -869,6 +877,7 @@ class PlayerView(QWidget):
         controls_row.addWidget(next_btn)
         controls_row.addSpacing(4)
         controls_row.addWidget(time_label)
+        controls_row.addWidget(remaining_time_label)
         controls_row.addStretch(1)
         controls_row.addWidget(speed_btn)
         controls_row.addWidget(sub_btn)
@@ -940,6 +949,7 @@ class PlayerView(QWidget):
         self._next_btn = next_btn
         self._seek_slider = seek_slider
         self._time_label = time_label
+        self._remaining_time_label = remaining_time_label
         self._speed_btn = speed_btn
         self._night_mode_btn = night_mode_btn
         self._aspect_cycle_btn = aspect_cycle_btn
@@ -1067,6 +1077,8 @@ class PlayerView(QWidget):
         self.set_title(format_display_filename(path), tooltip=Path(path).name)
         self._duration = 0.0
         self._bookmarks = []
+        start_pos = float(start_seconds) if (start_seconds and start_seconds > 0) else 0.0
+        self._update_time_labels(start_pos, 0.0)
         if self._seek_slider is not None:
             self._seek_slider.set_media_source(path, 0.0)
             self._seek_slider.set_ab_markers(None, None)
@@ -1119,8 +1131,7 @@ class PlayerView(QWidget):
         self._chapter_skip_windows = []
         self._bookmarks = []
         self.set_title("No video loaded")
-        if self._time_label is not None:
-            self._time_label.setText("00:00 / 00:00")
+        self._update_time_labels(0.0, 0.0)
         if self._seek_slider is not None:
             self._seek_slider.set_media_source(None, 0.0)
             self._seek_slider.set_ab_markers(None, None)
@@ -1270,6 +1281,7 @@ class PlayerView(QWidget):
             self._set_compact_pip_active(True, is_manual=False)
         else:
             self._set_compact_pip_active(False, is_manual=False)
+            self._update_time_labels(self.controller.time_pos, self._duration)
 
     def set_fullscreen_state(self, is_fullscreen: bool) -> None:
         self._is_fullscreen = is_fullscreen
@@ -1308,6 +1320,7 @@ class PlayerView(QWidget):
                 self._bottom_bar.set_bar_height(BOTTOM_BAR_HEIGHT)
             self._update_chapters_button()
             self._update_top_more_badge()
+            self._update_time_labels(self.controller.time_pos, self._duration)
             self.sync_overlay_geometry()
             if self._is_active_view:
                 self._cursor_timer.start()
@@ -2596,18 +2609,40 @@ class PlayerView(QWidget):
         self._seeking = True
         self._auto_hide_timer.stop()
 
+    def _update_time_labels(self, position: float | None, duration: float | None) -> None:
+        dur = (
+            float(duration)
+            if (duration is not None and math.isfinite(duration) and duration > 0.0)
+            else 0.0
+        )
+        if self._time_label is not None:
+            self._time_label.setText(f"{format_time(position)} / {format_time(dur)}")
+        if self._remaining_time_label is not None:
+            rem = format_remaining_time(position, dur)
+            if rem:
+                text = f"({rem})"
+                if self._remaining_time_label.text() != text:
+                    self._remaining_time_label.setText(text)
+                if self._remaining_time_label.isHidden():
+                    self._remaining_time_label.setVisible(True)
+            else:
+                if self._remaining_time_label.text():
+                    self._remaining_time_label.setText("")
+                if not self._remaining_time_label.isHidden():
+                    self._remaining_time_label.setVisible(False)
+
     def _on_seek_moved(self, value: int) -> None:
         if self._duration <= 0 or self._seek_slider is None:
             return
         target = (value / SEEK_SLIDER_MAX) * self._duration
-        if self._time_label is not None:
-            self._time_label.setText(f"{format_time(target)} / {format_time(self._duration)}")
+        self._update_time_labels(target, self._duration)
 
     def _on_seek_released(self) -> None:
         self._seeking = False
         if self._duration > 0 and self._seek_slider is not None:
             target = (self._seek_slider.value() / SEEK_SLIDER_MAX) * self._duration
             self.controller.seek_absolute(target)
+            self._update_time_labels(target, self._duration)
         self._restart_auto_hide()
 
     def _on_volume_slider_changed(self, value: int) -> None:
@@ -2634,8 +2669,7 @@ class PlayerView(QWidget):
         self._update_skip_intro_pill(pos)
         if self._seeking:
             return
-        if self._time_label is not None:
-            self._time_label.setText(f"{format_time(pos)} / {format_time(self._duration)}")
+        self._update_time_labels(pos, self._duration)
         if self._seek_slider is not None and self._duration > 0:
             slider_val = int(max(0.0, min(1.0, pos / self._duration)) * SEEK_SLIDER_MAX)
             self._seek_slider.blockSignals(True)
@@ -2646,10 +2680,7 @@ class PlayerView(QWidget):
         self._duration = duration
         if self._seek_slider is not None:
             self._seek_slider.set_media_source(self.controller.current_path, duration)
-        if self._time_label is not None:
-            self._time_label.setText(
-                f"{format_time(self.controller.time_pos)} / {format_time(duration)}"
-            )
+        self._update_time_labels(self.controller.time_pos, duration)
         self._rebuild_chapter_skip_windows()
 
     def _on_pause(self, paused: bool) -> None:
@@ -2660,6 +2691,7 @@ class PlayerView(QWidget):
         if paused:
             self.save_current_progress()
             if not self._is_compact_pip:
+                self._update_time_labels(self.controller.time_pos, self._duration)
                 self.show_overlays()
                 self._auto_hide_timer.stop()
         else:

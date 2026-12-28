@@ -99,7 +99,7 @@ DELAY_MAX_MS = 30000
 
 def format_time(seconds: float | None) -> str:
     """Format seconds as H:MM:SS or MM:SS."""
-    if seconds is None or seconds < 0:
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
         return "00:00"
     total = int(seconds)
     hours, rem = divmod(total, 3600)
@@ -107,6 +107,26 @@ def format_time(seconds: float | None) -> str:
     if hours > 0:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes:02d}:{secs:02d}"
+
+
+def format_remaining_time(
+    position: float | None,
+    duration: float | None,
+) -> str:
+    """Format remaining unscaled media time as '-MM:SS' or '-H:MM:SS'.
+
+    Returns '' when duration is unknown, non-finite, or <= 0.
+    Clamps to '-00:00' when position is at or past duration.
+    """
+    if duration is None or not math.isfinite(duration) or duration <= 0.0:
+        return ""
+    pos = (
+        0.0
+        if (position is None or not math.isfinite(position) or position < 0.0)
+        else float(position)
+    )
+    remaining = max(0.0, float(duration) - pos)
+    return f"-{format_time(remaining)}"
 
 
 def format_delay_ms(delay_ms: int) -> str:
@@ -1119,6 +1139,8 @@ class MpvController(QObject):
             clamped = max(0.0, min(seconds, self._last_duration or seconds))
             mode = "absolute+exact" if exact else "absolute"
             self._mpv.command("seek", clamped, mode)
+            self._last_time_pos = float(clamped)
+            self.time_pos_changed.emit(self._last_time_pos)
         except Exception:
             pass
 
@@ -1199,6 +1221,13 @@ class MpvController(QObject):
             self._mpv.chapter = clamped
             self._current_chapter = clamped
             self.chapter_index_changed.emit(clamped)
+            raw_time = self._chapters[clamped].get("time")
+            if raw_time is not None:
+                ch_time = max(0.0, float(raw_time))
+                if self._last_duration > 0.0:
+                    ch_time = min(ch_time, self._last_duration)
+                self._last_time_pos = ch_time
+                self.time_pos_changed.emit(ch_time)
             if show_osd:
                 title = str(self._chapters[clamped].get("title") or f"Chapter {clamped + 1}")
                 self.show_osd(f"Chapter {clamped + 1}/{len(self._chapters)}: {title}", 1200)

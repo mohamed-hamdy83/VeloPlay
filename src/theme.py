@@ -385,6 +385,13 @@ QLabel#timeLabel {{
     background-color: transparent;
 }}
 
+QLabel#remainingTimeLabel {{
+    color: {TEXT_MUTED};
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 12px;
+    background-color: transparent;
+}}
+
 /* Badges */
 QLabel#badgeRes {{
     background-color: rgba({ar}, {ag}, {ab}, 0.22);

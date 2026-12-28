@@ -730,3 +730,179 @@ def test_unified_pip_compact_bar_and_synced_dragging(qtbot, tmp_path: Path) -> N
     finally:
         qInstallMessageHandler(prev_handler)
         win.close()
+
+
+def test_remaining_time_formatting_and_theme_token() -> None:
+    """Cover <1h, >=1h, clamping, unknown/zero/non-finite durations, and theme token QSS."""
+    from src.player.mpv_widget import format_remaining_time, format_time
+    from src.theme import TEXT_MUTED, build_app_qss
+
+    # Under 1 hour
+    assert format_remaining_time(47.0, 2510.0) == "-41:03"
+    assert format_remaining_time(0.0, 125.0) == "-02:05"
+    # 1 hour or longer
+    assert format_remaining_time(0.0, 3600.0) == "-1:00:00"
+    assert format_remaining_time(65.0, 5465.0) == "-1:30:00"
+    # Negative position treated as 0
+    assert format_remaining_time(-5.0, 120.0) == "-02:00"
+    assert format_remaining_time(None, 120.0) == "-02:00"
+    # Clamping at/past duration (never double-negative)
+    assert format_remaining_time(100.0, 100.0) == "-00:00"
+    assert format_remaining_time(125.5, 100.0) == "-00:00"
+    # Unknown / zero / negative / non-finite duration hides remaining time
+    for bad_dur in (None, 0.0, -10.0, float("nan"), float("inf")):
+        assert format_remaining_time(10.0, bad_dur) == ""
+    # format_time guards non-finite values
+    for bad in (None, -1.0, float("nan"), float("inf")):
+        assert format_time(bad) == "00:00"
+
+    # Theme QSS uses TEXT_MUTED token and monospace styling across themes/accents
+    for theme_id, accent_id in (("dark_slate", "blue"), ("amoled", "emerald")):
+        qss = build_app_qss(theme_id, accent_id)
+        block_start = qss.index("QLabel#remainingTimeLabel {")
+        block = qss[block_start : qss.index("}", block_start)]
+        assert TEXT_MUTED in block
+        assert "Cascadia Mono" in block
+        assert "monospace" in block
+        assert "12px" in block
+
+
+def test_player_remaining_time_live_updates_and_pip_excluded(qtbot, tmp_path: Path) -> None:
+    """Verify PlayerView live remaining-time updates, clamping, hiding, and compact PiP exclusion."""
+    from src.player.player_view import SEEK_SLIDER_MAX
+
+    db_path = tmp_path / "rem_ui.db"
+    thumbs_dir = tmp_path / "thumbs"
+    thumbs_dir.mkdir()
+
+    win = MainWindow(db_path=db_path, thumbs_dir=thumbs_dir)
+    qtbot.addWidget(win)
+    win.resize(1280, 720)
+    win.show()
+    try:
+        pv = win.player_view
+        assert pv._time_label is not None
+        assert pv._remaining_time_label is not None
+        assert pv._remaining_time_label.objectName() == "remainingTimeLabel"
+        assert pv._time_label.text() == "00:00 / 00:00"
+        assert pv._remaining_time_label.isHidden() is True
+        assert pv._remaining_time_label.text() == ""
+
+        # Compact PiP hover bar must NOT have any timestamp labels
+        pip_label_names = {lbl.objectName() for lbl in pv._mini_pip_bar.findChildren(QLabel)}
+        assert "timeLabel" not in pip_label_names
+        assert "remainingTimeLabel" not in pip_label_names
+
+        # Normal playback tick (<1h)
+        pv._on_duration(2510.0)
+        pv._on_time_pos(47.0)
+        assert pv._time_label.text() == "00:47 / 41:50"
+        assert pv._remaining_time_label.text() == "(-41:03)"
+        assert pv._remaining_time_label.isHidden() is False
+        assert pv._bottom_bar.sizeHint().width() <= 912
+
+        # Seeking / scrubbing updates live
+        pv._on_seek_pressed()
+        pv._on_seek_moved(SEEK_SLIDER_MAX // 2)
+        assert pv._time_label.text() == "20:55 / 41:50"
+        assert pv._remaining_time_label.text() == "(-20:55)"
+        pv._seek_slider.setValue(int(SEEK_SLIDER_MAX * (1000.0 / 2510.0)))
+        pv._on_seek_released()
+        expected_target = (pv._seek_slider.value() / SEEK_SLIDER_MAX) * 2510.0
+        assert pv._time_label.text() == "16:39 / 41:50"
+        assert pv._remaining_time_label.text() == f"(-{int(2510.0 - expected_target) // 60:02d}:{int(2510.0 - expected_target) % 60:02d})"
+
+        # Mock mpv backend for immediate seek_absolute, chapter jump, and Skip Intro updates
+        class _FakeMpv:
+            def __init__(self) -> None:
+                self.chapter = 0
+                self.commands: list[tuple] = []
+
+            def command(self, *args) -> None:
+                self.commands.append(args)
+
+            def show_text(self, *_args) -> None:
+                pass
+
+        orig_mpv = pv.controller._mpv
+        orig_path = pv.controller._current_path
+        orig_dur = pv.controller._last_duration
+        orig_chapters = pv.controller._chapters
+        try:
+            pv.controller._mpv = _FakeMpv()
+            pv.controller._current_path = "C:\\fake\\ep1.mkv"
+            pv.controller._last_duration = 2510.0
+            pv.controller._chapters = [
+                {"title": "Intro", "time": 0.0},
+                {"title": "Act 1", "time": 120.0},
+            ]
+
+            # Chapter jump emits time_pos_changed and updates immediately
+            assert pv.controller.seek_chapter(1, show_osd=False) is True
+            assert pv._time_label.text() == "02:00 / 41:50"
+            assert pv._remaining_time_label.text() == "(-39:50)"
+
+            # Skip Intro jump updates immediately
+            pv._active_skip_window = {"start_ms": 0, "end_ms": 95_000, "label": "Skip Intro"}
+            pv.skip_intro()
+            assert pv._time_label.text() == "01:35 / 41:50"
+            assert pv._remaining_time_label.text() == "(-40:15)"
+
+            # Pause refreshes displayed time from controller
+            pv.controller._last_time_pos = 300.0
+            pv._on_pause(True)
+            assert pv._time_label.text() == "05:00 / 41:50"
+            assert pv._remaining_time_label.text() == "(-36:50)"
+        finally:
+            pv.controller._mpv = orig_mpv
+            pv.controller._current_path = orig_path
+            pv.controller._last_duration = orig_dur
+            pv.controller._chapters = orig_chapters
+
+        # Clamped at / past duration -> "-00:00"
+        pv._on_time_pos(2510.0)
+        assert pv._remaining_time_label.text() == "(-00:00)"
+        pv._on_time_pos(2600.0)
+        assert pv._remaining_time_label.text() == "(-00:00)"
+
+        # >= 1 hour formatting fits comfortably in bottom bar
+        pv._on_duration(5465.0)
+        pv._on_time_pos(65.0)
+        assert pv._time_label.text() == "01:05 / 1:31:05"
+        assert pv._remaining_time_label.text() == "(-1:30:00)"
+        assert pv._bottom_bar.sizeHint().width() <= 912
+
+        # Unknown / zero duration hides remaining time cleanly
+        pv.controller._last_time_pos = 65.0
+        pv._on_duration(0.0)
+        assert pv._time_label.text() == "01:05 / 00:00"
+        assert pv._remaining_time_label.isHidden() is True
+        assert pv._remaining_time_label.text() == ""
+
+        # stop_and_clear resets both labels and hides remaining time
+        pv._on_duration(600.0)
+        pv._on_time_pos(30.0)
+        assert pv._remaining_time_label.isHidden() is False
+        pv.stop_and_clear()
+        assert pv._time_label.text() == "00:00 / 00:00"
+        assert pv._remaining_time_label.isHidden() is True
+        assert pv._remaining_time_label.text() == ""
+
+        # Switching videos clears stale remaining time immediately before duration loads
+        pv._on_duration(600.0)
+        pv._on_time_pos(30.0)
+        assert pv._remaining_time_label.text() == "(-09:30)"
+        orig_ctrl_load = pv.controller.load_file
+        orig_ensure_init = pv.ensure_initialized
+        pv.ensure_initialized = lambda: None
+        pv.controller.load_file = lambda *_a, **_kw: None
+        try:
+            pv.load_file("C:\\fake\\next_ep.mkv", start_seconds=0.0)
+        finally:
+            pv.controller.load_file = orig_ctrl_load
+            pv.ensure_initialized = orig_ensure_init
+        assert pv._time_label.text() == "00:00 / 00:00"
+        assert pv._remaining_time_label.isHidden() is True
+        assert pv._remaining_time_label.text() == ""
+    finally:
+        win.close()
