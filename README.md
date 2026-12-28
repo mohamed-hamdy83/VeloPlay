@@ -14,6 +14,14 @@ VeloPlay is a fast, modern, folder-centric desktop video player and local media 
 | ![Library View](docs/screenshots/library.png) | ![Folder Detail View](docs/screenshots/folder.png) |
 | **Player View** | **Audio Equalizer** |
 | ![Player View](docs/screenshots/player.png) | ![Audio Equalizer](docs/screenshots/player-eq.png) |
+| **Library Watch Stats** | **Themes & Playback Settings** |
+| ![Library Watch Stats](docs/screenshots/watch-stats.png) | ![Themes & Playback Settings](docs/screenshots/settings-theme.png) |
+| **AMOLED Black & List View** | **Subtitles, Shortcuts & Portable Mode** |
+| ![AMOLED Black & List View](docs/screenshots/theme-amoled.png) | ![Subtitles, Shortcuts & Portable Mode](docs/screenshots/settings-bottom.png) |
+| **Real-Time Playback Stats** | **Picture Adjustments & Night Mode** |
+| ![Real-Time Playback Stats](docs/screenshots/stats.png) | ![Picture Adjustments & Night Mode](docs/screenshots/pic-adjust.png) |
+| **Unified Picture-in-Picture** | **VeloPlay v1.0.0 Release** |
+| ![Unified Picture-in-Picture](docs/screenshots/pip.png) | ![VeloPlay v1.0.0 Release](docs/screenshots/github-release.png) |
 
 ## Features
 
@@ -136,7 +144,7 @@ VeloPlay/
 ├── assets/                   # App icons (icon.ico, icon.png, icon.jpeg)
 ├── bin/                      # Untracked local binaries (libmpv-2.dll, ffmpeg.exe, ffprobe.exe)
 ├── docs/
-│   └── screenshots/          # README screenshots (library.png, folder.png, player.png, player-eq.png)
+│   └── screenshots/          # README screenshots (12 UI captures + app icon) player.png, player-eq.png)
 ├── src/
 │   ├── config.py             # App constants, media extensions, paths, DLL registration
 │   ├── theme.py              # Dark Slate / AMOLED Black themes & accent QSS generator
