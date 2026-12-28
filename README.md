@@ -7,13 +7,13 @@
 
 VeloPlay is a fast, modern, folder-centric desktop video player and local media library for Windows 11. Built with Python, PySide6, libmpv, FFmpeg, and SQLite, it combines zero-clutter library browsing, hardware-accelerated playback, unified Picture-in-Picture, and deep customization in a native dark UI.
 
-<!-- Screenshots (uncomment once clean screenshots are added)
 ## Screenshots
 
-| Library | Folder View | Player |
-| :---: | :---: | :---: |
-| ![Library view](docs/screenshots/library.png) | ![Folder view](docs/screenshots/folder.png) | ![Player view](docs/screenshots/player.png) |
--->
+| Library View | Folder Detail View |
+| :---: | :---: |
+| ![Library View](docs/screenshots/library.png) | ![Folder Detail View](docs/screenshots/folder.png) |
+| **Player View** | **Audio Equalizer** |
+| ![Player View](docs/screenshots/player.png) | ![Audio Equalizer](docs/screenshots/player-eq.png) |
 
 ## Features
 
@@ -135,6 +135,8 @@ Prebuilt Windows 11 releases are published on [GitHub Releases](https://github.c
 VeloPlay/
 ├── assets/                   # App icons (icon.ico, icon.png, icon.jpeg)
 ├── bin/                      # Untracked local binaries (libmpv-2.dll, ffmpeg.exe, ffprobe.exe)
+├── docs/
+│   └── screenshots/          # README screenshots (library.png, folder.png, player.png, player-eq.png)
 ├── src/
 │   ├── config.py             # App constants, media extensions, paths, DLL registration
 │   ├── theme.py              # Dark Slate / AMOLED Black themes & accent QSS generator
