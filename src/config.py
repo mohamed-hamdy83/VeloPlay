@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 APP_NAME = "VeloPlay"
-APP_VERSION = "0.1.0"
+APP_VERSION = "1.0.0"
+GITHUB_REPO = "mohamed-hamdy83/VeloPlay"
 
 VIDEO_EXTENSIONS = frozenset(
     {
@@ -89,11 +90,28 @@ def get_bin_dir() -> Path:
     return bin_dirs[0]
 
 
-def get_app_data_dir() -> Path:
-    """Return %APPDATA%/VeloPlay (created if needed)."""
-    appdata = os.environ.get("APPDATA")
-    base = Path(appdata) if appdata else Path.home() / ".config"
-    path = base / APP_NAME
+def get_portable_base_dir() -> Path:
+    """Return the directory beside VeloPlay.exe (frozen) or project root (dev mode)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def is_portable_mode(base_dir: Path | None = None) -> bool:
+    """Return True when portable.flag or portable.txt exists next to the app."""
+    base = Path(base_dir) if base_dir is not None else get_portable_base_dir()
+    return (base / "portable.flag").is_file() or (base / "portable.txt").is_file()
+
+
+def get_app_data_dir(base_dir: Path | None = None) -> Path:
+    """Return ./data/ in Portable Mode, otherwise %APPDATA%/VeloPlay (created if needed)."""
+    if is_portable_mode(base_dir):
+        base = Path(base_dir) if base_dir is not None else get_portable_base_dir()
+        path = base / "data"
+    else:
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else Path.home() / ".config"
+        path = base / APP_NAME
     path.mkdir(parents=True, exist_ok=True)
     return path
 

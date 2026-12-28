@@ -602,6 +602,12 @@ class LibraryView(QWidget):
     def _build_more_menu(self) -> QMenu:
         menu = QMenu(self)
 
+        update_info = getattr(self, "_available_update", None)
+        if update_info is not None and getattr(update_info, "is_update_available", False):
+            act_update = menu.addAction(f"Update Available (v{update_info.latest_version})…")
+            act_update.triggered.connect(lambda: self._open_update_url(update_info.release_url))
+            menu.addSeparator()
+
         q_label = (
             f"Watch Later Queue ({self._queue_count})"
             if self._queue_count > 0
@@ -650,16 +656,39 @@ class LibraryView(QWidget):
         pos.setY(pos.y() + 6)
         menu.exec(pos)
 
-    def update_queue_count(self, count: int) -> None:
-        self._queue_count = max(0, int(count))
-        if self._queue_count > 0:
+    def set_available_update(self, info: object | None) -> None:
+        self._available_update = info
+        self._refresh_more_badge()
+
+    def _open_update_url(self, url: str) -> None:
+        from PySide6.QtCore import QUrl  # noqa: PLC0415
+        from PySide6.QtGui import QDesktopServices  # noqa: PLC0415
+
+        if url:
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _refresh_more_badge(self) -> None:
+        update_info = getattr(self, "_available_update", None)
+        has_update = bool(update_info is not None and getattr(update_info, "is_update_available", False))
+        if has_update:
+            from src.theme import get_theme_tokens  # noqa: PLC0415
+
+            self.more_btn.set_badge_color(get_theme_tokens()["accent_light"])
+            self.more_btn.setToolTip(
+                f"More options — Update Available (v{update_info.latest_version})"
+            )
+        elif self._queue_count > 0:
             self.more_btn.set_badge_color("#1E88E5")
             self.more_btn.setToolTip(f"More options — Watch Later Queue ({self._queue_count})")
         else:
             self.more_btn.set_badge_color(None)
             self.more_btn.setToolTip(
-                "More (Queue, Select Mode, Stats, Hidden Folders, Manage Roots, Rescan, Open File, Settings)"
+                "More options (Queue, Select, Stats, Hidden, Manage Roots, Rescan, Open, Settings)"
             )
+
+    def update_queue_count(self, count: int) -> None:
+        self._queue_count = max(0, int(count))
+        self._refresh_more_badge()
 
     def refresh(self) -> None:
         self.update_queue_count(self._db.get_watch_later_count())

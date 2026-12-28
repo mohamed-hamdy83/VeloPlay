@@ -321,6 +321,11 @@ class MainWindow(QMainWindow):
 
         self._connect_views()
 
+        self._update_worker = None
+        self._update_startup_timer = QTimer(self)
+        self._update_startup_timer.setSingleShot(True)
+        self._update_startup_timer.timeout.connect(lambda: self.start_update_check(is_manual=False))
+        self._apply_saved_theme()
         self._setup_shortcuts()
         self._set_player_shortcuts_enabled(False)
         app = QApplication.instance()
@@ -334,6 +339,7 @@ class MainWindow(QMainWindow):
         self._connect_smtc()
         self._connect_ipc_server()
         self.library_view.refresh()
+        self._schedule_startup_update_check()
 
     def _load_player_defaults(self) -> None:
         hwdec_enabled = self.db.get_setting("hwdec_enabled", "1") != "0"
@@ -552,82 +558,164 @@ class MainWindow(QMainWindow):
             return False
         return True
 
-    def _setup_shortcuts(self) -> None:
-        c = self.player_view.controller
+    def _apply_saved_theme(self) -> None:
+        from src.theme import apply_app_theme, load_theme_settings  # noqa: PLC0415
 
-        def bind_global(key: str, callback) -> None:
-            sc = QShortcut(QKeySequence(key), self)
-            sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
-            sc.activated.connect(callback)
-            self._global_shortcuts.append(sc)
+        theme_id, accent_id = load_theme_settings(self.db)
+        self._apply_theme(theme_id, accent_id)
+
+    def _apply_theme(self, theme_id: str, accent_id: str) -> None:
+        from src.theme import apply_app_theme  # noqa: PLC0415
+
+        tokens = apply_app_theme(QApplication.instance(), theme_id, accent_id)
+        if hasattr(self, "_pip_window") and self._pip_window is not None:
+            self._pip_window.apply_accent_color(tokens["accent_light"])
+
+    def _schedule_startup_update_check(self) -> None:
+        from src.update_checker import CHECK_UPDATES_SETTING_KEY  # noqa: PLC0415
+
+        if self.db.get_setting(CHECK_UPDATES_SETTING_KEY, "1") == "0":
+            return
+        self._update_startup_timer.start(2500)
+
+    def start_update_check(self, *, is_manual: bool = False) -> None:
+        from src.update_checker import UpdateCheckWorker  # noqa: PLC0415
+
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        worker = UpdateCheckWorker(is_manual=is_manual, parent=self)
+        worker.update_checked.connect(self._on_update_checked)
+        self._update_worker = worker
+        worker.start()
+
+    def _on_update_checked(self, info: object | None, is_manual: bool) -> None:
+        if info is not None and getattr(info, "is_update_available", False):
+            self.library_view.set_available_update(info)
+            if is_manual:
+                from PySide6.QtCore import QUrl  # noqa: PLC0415
+                from PySide6.QtGui import QDesktopServices  # noqa: PLC0415
+
+                reply = QMessageBox.information(
+                    self,
+                    "Update Available",
+                    f"VeloPlay v{info.latest_version} is available (current: v{info.current_version}).\n\n"
+                    "Open the release page in your browser?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    QDesktopServices.openUrl(QUrl(info.release_url))
+        elif is_manual:
+            if info is None:
+                QMessageBox.information(
+                    self,
+                    "Check for Updates",
+                    "Could not check for updates right now. Please try again later.",
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    "Up to Date",
+                    f"You are running the latest version (v{info.current_version}).",
+                )
+
+    def _build_shortcut_handlers(self) -> dict[str, object]:
+        c = self.player_view.controller
+        return {
+            "fullscreen": self.toggle_fullscreen,
+            "pip": self.toggle_pip,
+            "screen_lock": lambda: self.player_view.set_screen_locked(
+                not self.player_view.is_screen_locked
+            ),
+            "play_pause": c.toggle_pause,
+            "seek_back": lambda: c.seek_relative(-10),
+            "seek_forward": lambda: c.seek_relative(10),
+            "seek_back_fine": lambda: c.seek_relative(-3),
+            "seek_forward_fine": lambda: c.seek_relative(3),
+            "seek_back_long": lambda: c.seek_relative(-60),
+            "seek_forward_long": lambda: c.seek_relative(60),
+            "prev_chapter": c.prev_chapter,
+            "next_chapter": c.next_chapter,
+            "prev_video": self.play_prev_in_playlist,
+            "next_video": self.play_next_in_playlist,
+            "volume_up": lambda: c.adjust_volume(5),
+            "volume_down": lambda: c.adjust_volume(-5),
+            "mute": c.toggle_mute,
+            "night_mode": lambda: (
+                self.player_view._night_mode_btn.click()
+                if self.player_view._night_mode_btn is not None
+                else None
+            ),
+            "cycle_aspect": c.cycle_aspect_ratio,
+            "cycle_crop": c.cycle_crop_mode,
+            "speed_down": lambda: c.adjust_speed(-SPEED_STEP),
+            "speed_up": lambda: c.adjust_speed(SPEED_STEP),
+            "speed_reset": c.reset_speed,
+            "cycle_audio": c.cycle_audio_track,
+            "cycle_sub": c.cycle_primary_sub_track,
+            "cycle_sub_sec": c.cycle_secondary_sub_track,
+            "sub_delay_down": lambda: c.adjust_sub_delay_ms(-DELAY_STEP_MS),
+            "sub_delay_up": lambda: c.adjust_sub_delay_ms(DELAY_STEP_MS),
+            "audio_delay_down": lambda: c.adjust_audio_delay_ms(-DELAY_STEP_MS),
+            "audio_delay_up": lambda: c.adjust_audio_delay_ms(DELAY_STEP_MS),
+            "add_bookmark": self.player_view.prompt_add_bookmark,
+            "toggle_stats": self._on_toggle_stats_hud,
+            "frame_step": c.frame_step,
+            "cycle_loop": c.cycle_loop_mode,
+            "cycle_ab_loop": c.cycle_ab_loop,
+        }
+
+    def _setup_shortcuts(self) -> None:
+        sc_open = QShortcut(QKeySequence("Ctrl+O"), self)
+        sc_open.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        sc_open.activated.connect(self.open_file_dialog)
+        self._global_shortcuts.append(sc_open)
+        self._reload_player_shortcuts()
+
+    def _reload_player_shortcuts(self) -> None:
+        from src.player.shortcuts import load_shortcut_config, resolve_shortcuts  # noqa: PLC0415
+
+        for sc in self._player_shortcuts:
+            sc.setEnabled(False)
+            sc.deleteLater()
+        self._player_shortcuts.clear()
+
+        preset_id, overrides = load_shortcut_config(self.db)
+        bindings = resolve_shortcuts(preset_id, overrides)
+        handlers = self._build_shortcut_handlers()
+        enabled_now = self.stack.currentIndex() == self.PAGE_PLAYER
 
         def bind_player(key: str | Qt.Key, callback) -> None:
             sc = QShortcut(QKeySequence(key), self)
             sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            sc.setEnabled(enabled_now)
             sc.activated.connect(lambda fn=callback: self._if_playing(fn))
             self._player_shortcuts.append(sc)
 
-        bind_global("Ctrl+O", self.open_file_dialog)
-
-        # Playback & window controls (Section 5 VLC Defaults)
-        # Note: Space and Tab are handled via player-scoped eventFilter (Hold Space = 2.0x, Tab = Skip Intro)
-        bind_player("F", self.toggle_fullscreen)
+        # Escape stays always bound for fullscreen/popup/PiP exit
         bind_player("Escape", self._on_escape)
 
-        # Seeking & Chapters
-        bind_player("Left", lambda: c.seek_relative(-10))
-        bind_player("Right", lambda: c.seek_relative(10))
-        bind_player("Shift+Left", lambda: c.seek_relative(-3))
-        bind_player("Shift+Right", lambda: c.seek_relative(3))
-        bind_player("Ctrl+Left", lambda: c.seek_relative(-60))
-        bind_player("Ctrl+Right", lambda: c.seek_relative(60))
-        bind_player(Qt.Key.Key_PageUp, c.prev_chapter)
-        bind_player(Qt.Key.Key_PageDown, c.next_chapter)
+        for action_id, key_str in bindings.items():
+            if not key_str or action_id not in handlers:
+                continue
+            # Stats HUD handles its own locked/active checks cleanly
+            if action_id == "toggle_stats":
+                sc_s = QShortcut(QKeySequence(key_str), self)
+                sc_s.setContext(Qt.ShortcutContext.ApplicationShortcut)
+                sc_s.setEnabled(enabled_now)
+                sc_s.activated.connect(handlers[action_id])
+                self._player_shortcuts.append(sc_s)
+            else:
+                bind_player(key_str, handlers[action_id])
 
-        # Bookmarks & Stats HUD
-        bind_player("Ctrl+B", self.player_view.prompt_add_bookmark)
-        sc_stats = QShortcut(QKeySequence("I"), self)
-        sc_stats.setContext(Qt.ShortcutContext.ApplicationShortcut)
-        sc_stats.activated.connect(self._on_toggle_stats_hud)
-        self._player_shortcuts.append(sc_stats)
-
-        # Volume & Mute (up to 200% boost)
-        bind_player("Up", lambda: c.adjust_volume(5))
-        bind_player("Down", lambda: c.adjust_volume(-5))
-        bind_player("M", c.toggle_mute)
-
-        # Playlist navigation
-        bind_player("N", self.play_next_in_playlist)
-        bind_player("P", self.play_prev_in_playlist)
-
-        # Playback speed (0.25x–4.0x, pitch corrected)
-        bind_player("[", lambda: c.adjust_speed(-SPEED_STEP))
-        bind_player("]", lambda: c.adjust_speed(SPEED_STEP))
-        bind_player("-", lambda: c.adjust_speed(-SPEED_STEP))
-        bind_player("+", lambda: c.adjust_speed(SPEED_STEP))
-        bind_player("Shift+=", lambda: c.adjust_speed(SPEED_STEP))
-        bind_player("=", c.reset_speed)
-
-        # Video aspect ratio / crop
-        bind_player("A", c.cycle_aspect_ratio)
-        bind_player("C", c.cycle_crop_mode)
-
-        # Subtitles & audio tracks
-        bind_player("V", c.cycle_primary_sub_track)
-        bind_player("Shift+V", c.cycle_secondary_sub_track)
-        bind_player("B", c.cycle_audio_track)
-
-        # Subtitle & audio sync delay (-/+50ms)
-        bind_player("G", lambda: c.adjust_sub_delay_ms(-DELAY_STEP_MS))
-        bind_player("H", lambda: c.adjust_sub_delay_ms(DELAY_STEP_MS))
-        bind_player("J", lambda: c.adjust_audio_delay_ms(-DELAY_STEP_MS))
-        bind_player("K", lambda: c.adjust_audio_delay_ms(DELAY_STEP_MS))
-
-        # Frame stepping, loop modes, A-B repeat & PiP
-        bind_player("E", c.frame_step)
-        bind_player("L", c.cycle_loop_mode)
-        bind_player("Shift+L", c.cycle_ab_loop)
-        bind_player("Alt+P", self.toggle_pip)
+        # Extra VLC convenience aliases for speed when in VLC preset
+        if preset_id == "vlc":
+            c = self.player_view.controller
+            if bindings.get("speed_down") == "[":
+                bind_player("-", lambda: c.adjust_speed(-SPEED_STEP))
+            if bindings.get("speed_up") == "]":
+                bind_player("+", lambda: c.adjust_speed(SPEED_STEP))
+                bind_player("Shift+=", lambda: c.adjust_speed(SPEED_STEP))
 
     def _set_player_shortcuts_enabled(self, enabled: bool) -> None:
         for sc in self._player_shortcuts:
@@ -974,7 +1062,8 @@ class MainWindow(QMainWindow):
                 self._was_minimized = True
                 self._cancel_space_hold()
                 self.player_view.hide_stats_overlay()
-                self.player_view.hide_overlays(force=True)
+                if not self._is_pip:
+                    self.player_view.hide_overlays(force=True)
                 if (
                     not self._is_pip
                     and not self._entering_auto_pip
@@ -1033,7 +1122,7 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(20, self.player_view.sync_overlay_geometry)
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
-        if not self._toggling_pip:
+        if not self._toggling_pip and not self._is_pip:
             self.player_view.hide_overlays(force=True)
         super().hideEvent(event)
 
@@ -1186,10 +1275,23 @@ class MainWindow(QMainWindow):
         fresh = self.db.get_video_by_id(video.id) or video
         self.play_file(fresh.path)
 
+    def open_shortcuts_dialog(self) -> None:
+        from src.player.shortcuts import ShortcutsDialog  # noqa: PLC0415
+
+        dlg = ShortcutsDialog(self.db, parent=self)
+        if dlg.exec() == ShortcutsDialog.DialogCode.Accepted:
+            self._reload_player_shortcuts()
+
     def open_settings_dialog(self) -> None:
+        from src.theme import load_theme_settings  # noqa: PLC0415
+
+        prev_theme, prev_accent = load_theme_settings(self.db)
         dlg = SettingsDialog(
             db=self.db,
             on_open_subtitle_style=self.open_subtitle_style_dialog,
+            on_theme_changed=self._apply_theme,
+            on_open_shortcuts=self.open_shortcuts_dialog,
+            on_check_updates=lambda: self.start_update_check(is_manual=True),
             parent=self,
         )
         if dlg.exec() == SettingsDialog.DialogCode.Accepted:
@@ -1202,7 +1304,11 @@ class MainWindow(QMainWindow):
             self._remember_folder_prefs = (
                 self.db.get_setting(REMEMBER_FOLDER_PREFS_SETTING_KEY, "1") != "0"
             )
+            self._apply_saved_theme()
             self.library_view.refresh()
+        else:
+            # Revert live theme preview if cancelled
+            self._apply_theme(prev_theme, prev_accent)
 
     def open_subtitle_style_dialog(self) -> None:
         c = self.player_view.controller
@@ -2156,6 +2262,9 @@ class MainWindow(QMainWindow):
         self._flush_video_adj_setting()
         self._flush_eq_setting()
         self._smtc.close()
+        self._update_startup_timer.stop()
+        if self._update_worker is not None and self._update_worker.isRunning():
+            self._update_worker.wait(1000)
         self.player_view.shutdown()
         self._pip_window.shutdown()
         self.scanner.shutdown()

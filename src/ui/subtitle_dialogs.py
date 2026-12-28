@@ -10,6 +10,7 @@ from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
+    QComboBox,
     QDialog,
     QFontComboBox,
     QFormLayout,
@@ -105,26 +106,89 @@ class _PaddedCodeSpinBox(QSpinBox):
 
 
 class SettingsDialog(QDialog):
-    """Application settings dialog (OpenSubtitles REST API key & preferences)."""
+    """Application settings dialog (Appearance, Playback, Shortcuts, Portability, Updates, OpenSubtitles)."""
 
     def __init__(
         self,
         db: LibraryDatabase,
         on_open_subtitle_style: Callable[[], None] | None = None,
+        on_theme_changed: Callable[[str, str], None] | None = None,
+        on_open_shortcuts: Callable[[], None] | None = None,
+        on_check_updates: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        from src.config import APP_VERSION, is_portable_mode  # noqa: PLC0415
+        from src.theme import (  # noqa: PLC0415
+            ACCENT_PRESETS,
+            BASE_THEMES,
+            load_theme_settings,
+        )
+        from src.update_checker import CHECK_UPDATES_SETTING_KEY  # noqa: PLC0415
+
         self.setWindowTitle("Settings")
         icon_path = get_app_icon_path()
         if icon_path is not None:
             self.setWindowIcon(QIcon(str(icon_path)))
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(520)
+        self.resize(540, 660)
         self._db = db
         self._on_open_subtitle_style = on_open_subtitle_style
+        self._on_theme_changed = on_theme_changed
+        self._on_open_shortcuts = on_open_shortcuts
+        self._on_check_updates = on_check_updates
+        self._check_updates_key = CHECK_UPDATES_SETTING_KEY
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(16, 16, 16, 16)
+        root_layout.setSpacing(12)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll_host = QWidget()
+        layout = QVBoxLayout(scroll_host)
+        layout.setContentsMargins(2, 2, 6, 2)
+        layout.setSpacing(12)
+        scroll.setWidget(scroll_host)
+        root_layout.addWidget(scroll, 1)
+
+        # Appearance card (Theme & Accent live presets)
+        app_card = QFrame()
+        app_card.setObjectName("card")
+        app_layout = QVBoxLayout(app_card)
+        app_layout.setContentsMargins(14, 12, 14, 12)
+        app_layout.setSpacing(8)
+        app_title = QLabel("Appearance")
+        app_title.setObjectName("sectionTitle")
+        app_layout.addWidget(app_title)
+
+        cur_theme, cur_accent = load_theme_settings(self._db)
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(10)
+        theme_row.addWidget(QLabel("Theme:"))
+        self.theme_combo = QComboBox()
+        for tid, base in BASE_THEMES.items():
+            self.theme_combo.addItem(base.label, tid)
+        t_idx = self.theme_combo.findData(cur_theme)
+        if t_idx >= 0:
+            self.theme_combo.setCurrentIndex(t_idx)
+        theme_row.addWidget(self.theme_combo, 1)
+
+        theme_row.addSpacing(8)
+        theme_row.addWidget(QLabel("Accent:"))
+        self.accent_combo = QComboBox()
+        for aid, acc in ACCENT_PRESETS.items():
+            self.accent_combo.addItem(acc.label, aid)
+        a_idx = self.accent_combo.findData(cur_accent)
+        if a_idx >= 0:
+            self.accent_combo.setCurrentIndex(a_idx)
+        theme_row.addWidget(self.accent_combo, 1)
+        app_layout.addLayout(theme_row)
+
+        self.theme_combo.currentIndexChanged.connect(self._emit_live_theme)
+        self.accent_combo.currentIndexChanged.connect(self._emit_live_theme)
+        layout.addWidget(app_card)
 
         # Playback preferences card
         pb_card = QFrame()
@@ -273,6 +337,85 @@ class SettingsDialog(QDialog):
             style_row.addWidget(style_btn)
             layout.addLayout(style_row)
 
+        # Keyboard Shortcuts card
+        sc_card = QFrame()
+        sc_card.setObjectName("card")
+        sc_layout = QHBoxLayout(sc_card)
+        sc_layout.setContentsMargins(14, 12, 14, 12)
+        sc_layout.setSpacing(10)
+        sc_info = QVBoxLayout()
+        sc_info.setSpacing(2)
+        sc_title = QLabel("Keyboard Shortcuts")
+        sc_title.setObjectName("sectionTitle")
+        sc_sub = QLabel("Switch VLC / YouTube / mpv presets or remap individual keys.")
+        sc_sub.setObjectName("mutedLabel")
+        sc_info.addWidget(sc_title)
+        sc_info.addWidget(sc_sub)
+        sc_layout.addLayout(sc_info, 1)
+        self.shortcuts_btn = QPushButton("Customize Shortcuts…")
+        self.shortcuts_btn.clicked.connect(self._open_shortcuts_dialog)
+        sc_layout.addWidget(self.shortcuts_btn)
+        layout.addWidget(sc_card)
+
+        # Portability & Watch-History Backup card
+        port_card = QFrame()
+        port_card.setObjectName("card")
+        port_layout = QVBoxLayout(port_card)
+        port_layout.setContentsMargins(14, 12, 14, 12)
+        port_layout.setSpacing(8)
+        port_hdr = QHBoxLayout()
+        port_title = QLabel("Portability & Backup")
+        port_title.setObjectName("sectionTitle")
+        port_hdr.addWidget(port_title)
+        port_hdr.addStretch(1)
+        self.portable_badge = QLabel("Portable Mode active")
+        self.portable_badge.setObjectName("badgePortable")
+        self.portable_badge.setVisible(is_portable_mode())
+        port_hdr.addWidget(self.portable_badge)
+        port_layout.addLayout(port_hdr)
+
+        port_btns = QHBoxLayout()
+        port_btns.setSpacing(8)
+        self.export_history_btn = QPushButton("Export Watch History (JSON)…")
+        self.export_history_btn.clicked.connect(self._on_export_history)
+        self.import_history_btn = QPushButton("Import Watch History (JSON)…")
+        self.import_history_btn.clicked.connect(self._on_import_history)
+        port_btns.addWidget(self.export_history_btn)
+        port_btns.addWidget(self.import_history_btn)
+        port_btns.addStretch(1)
+        port_layout.addLayout(port_btns)
+        self.backup_status_lbl = QLabel("")
+        self.backup_status_lbl.setObjectName("mutedLabel")
+        self.backup_status_lbl.setVisible(False)
+        port_layout.addWidget(self.backup_status_lbl)
+        layout.addWidget(port_card)
+
+        # Updates card
+        upd_card = QFrame()
+        upd_card.setObjectName("card")
+        upd_layout = QVBoxLayout(upd_card)
+        upd_layout.setContentsMargins(14, 12, 14, 12)
+        upd_layout.setSpacing(8)
+        upd_hdr = QHBoxLayout()
+        upd_title = QLabel("Updates")
+        upd_title.setObjectName("sectionTitle")
+        upd_hdr.addWidget(upd_title)
+        upd_hdr.addStretch(1)
+        upd_ver = QLabel(f"v{APP_VERSION}")
+        upd_ver.setObjectName("mutedLabel")
+        upd_hdr.addWidget(upd_ver)
+        upd_layout.addLayout(upd_hdr)
+
+        upd_row = QHBoxLayout()
+        self.check_updates_cb = QCheckBox("Check for updates on startup")
+        self.check_updates_cb.setChecked(self._db.get_setting(self._check_updates_key, "1") != "0")
+        upd_row.addWidget(self.check_updates_cb, 1)
+        self.check_updates_btn = QPushButton("Check for Updates")
+        self.check_updates_btn.clicked.connect(self._on_manual_check_updates)
+        upd_row.addWidget(self.check_updates_btn)
+        upd_layout.addLayout(upd_row)
+        layout.addWidget(upd_card)
+
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
         cancel_btn = QPushButton("Cancel")
@@ -282,7 +425,73 @@ class SettingsDialog(QDialog):
         save_btn.clicked.connect(self._save_and_accept)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(save_btn)
-        layout.addLayout(btn_row)
+        root_layout.addLayout(btn_row)
+
+    def _emit_live_theme(self) -> None:
+        if self._on_theme_changed is not None:
+            tid = str(self.theme_combo.currentData() or "dark_slate")
+            aid = str(self.accent_combo.currentData() or "blue")
+            self._on_theme_changed(tid, aid)
+
+    def _open_shortcuts_dialog(self) -> None:
+        if self._on_open_shortcuts is not None:
+            self._on_open_shortcuts()
+            return
+        from src.player.shortcuts import ShortcutsDialog  # noqa: PLC0415
+
+        dlg = ShortcutsDialog(self._db, parent=self)
+        dlg.exec()
+
+    def _on_export_history(self) -> None:
+        from PySide6.QtWidgets import QFileDialog  # noqa: PLC0415
+
+        from src.database.backup import export_watch_history  # noqa: PLC0415
+
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Watch History",
+            "veloplay_watch_history.json",
+            "JSON Files (*.json)",
+        )
+        if not path:
+            return
+        try:
+            payload = export_watch_history(self._db, path)
+            self.backup_status_lbl.setText(
+                f"Exported {len(payload['videos'])} videos, {len(payload['bookmarks'])} bookmarks."
+            )
+            self.backup_status_lbl.setVisible(True)
+        except Exception as exc:
+            self.backup_status_lbl.setText(f"Export failed: {exc}")
+            self.backup_status_lbl.setVisible(True)
+
+    def _on_import_history(self) -> None:
+        from PySide6.QtWidgets import QFileDialog  # noqa: PLC0415
+
+        from src.database.backup import import_watch_history  # noqa: PLC0415
+
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Watch History",
+            "",
+            "JSON Files (*.json)",
+        )
+        if not path:
+            return
+        try:
+            res = import_watch_history(self._db, path)
+            self.backup_status_lbl.setText(
+                f"Merged: {res['videos_updated']} videos, {res['bookmarks_added']} bookmarks, "
+                f"{res['queue_added']} queue items."
+            )
+            self.backup_status_lbl.setVisible(True)
+        except Exception as exc:
+            self.backup_status_lbl.setText(f"Import failed: {exc}")
+            self.backup_status_lbl.setVisible(True)
+
+    def _on_manual_check_updates(self) -> None:
+        if self._on_check_updates is not None:
+            self._on_check_updates()
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
@@ -337,7 +546,18 @@ class SettingsDialog(QDialog):
         self.show_key_btn.setText("Hide" if checked else "Show")
 
     def _save_and_accept(self) -> None:
+        from src.theme import save_theme_settings  # noqa: PLC0415
+
         # All SQLite writes stay strictly on the main thread.
+        save_theme_settings(
+            self._db,
+            str(self.theme_combo.currentData() or "dark_slate"),
+            str(self.accent_combo.currentData() or "blue"),
+        )
+        self._db.set_setting(
+            self._check_updates_key,
+            "1" if self.check_updates_cb.isChecked() else "0",
+        )
         self._db.set_setting(
             BACKGROUND_AUDIO_SETTING_KEY,
             "1" if self.background_audio_cb.isChecked() else "0",

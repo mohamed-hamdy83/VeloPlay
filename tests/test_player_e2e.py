@@ -11,7 +11,7 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QImage, QMouseEvent
 from PySide6.QtWidgets import QApplication
 
@@ -379,7 +379,7 @@ def test_full_player_spec_e2e(qtbot, tmp_path: Path, app_appdata: Path, media_bu
         c.set_pause(False)
         qtbot.wait(120)
         win.showMinimized()
-        qtbot.waitUntil(lambda: win._is_pip and not win.isMinimized(), timeout=3000)
+        qtbot.waitUntil(lambda: win._is_pip and win._pip_window.isVisible(), timeout=3000)
         assert not c.is_paused
         win.toggle_pip()
         qtbot.wait(220)
@@ -426,11 +426,13 @@ def test_full_player_spec_e2e(qtbot, tmp_path: Path, app_appdata: Path, media_bu
         assert not c.is_paused
         assert int(pv.surface.winId()) == orig_surf_hwnd
         assert all(not sc.isEnabled() for sc in win._player_shortcuts)
-        mini_geo = pv.geometry()
+        host_origin = win._central_host.mapToGlobal(QPoint(0, 0))
         host_rect = win._central_host.rect()
+        mini_geo = win._pip_window.geometry()
         assert 350 <= mini_geo.width() <= 368 and 195 <= mini_geo.height() <= 210
-        assert mini_geo.right() <= host_rect.right() and mini_geo.bottom() <= host_rect.bottom()
-        assert "1E88E5" in pv.styleSheet()
+        assert mini_geo.right() <= host_origin.x() + host_rect.right() + 1
+        assert mini_geo.bottom() <= host_origin.y() + host_rect.bottom() + 1
+        assert "border: 1px solid" in win._pip_window.styleSheet()
 
         # Library search bar receives typing normally while Mini-PiP is visible
         win.library_view.search_input.setFocus()
@@ -440,13 +442,13 @@ def test_full_player_spec_e2e(qtbot, tmp_path: Path, app_appdata: Path, media_bu
         win.library_view.search_input.clear()
 
         # Dragging Mini-PiP moves and clamps within MainWindow
-        old_pos = pv.geometry().topLeft()
+        old_pos = win._pip_window.pos()
         win._on_mini_pip_drag(-120, -80)
         qtbot.wait(60)
-        assert pv.geometry().topLeft() != old_pos
+        assert win._pip_window.pos() != old_pos
         win._on_mini_pip_drag(-5000, -5000)
         qtbot.wait(60)
-        assert pv.geometry().left() >= 0 and pv.geometry().top() >= 0
+        assert win._pip_window.x() >= host_origin.x() and win._pip_window.y() >= host_origin.y()
 
         # Double-click on Mini-PiP (or Expand button) returns cleanly to Full Player View
         pv._mini_pip_expand_btn.click()
@@ -531,24 +533,28 @@ def test_full_player_spec_e2e(qtbot, tmp_path: Path, app_appdata: Path, media_bu
         qtbot.wait(80)
         assert not pv.is_screen_locked and pv._top_bar.isVisible()
 
-        # PiP toggle + topmost promotion/clearing + minimize orphan check
+        # PiP toggle + topmost promotion/clearing on shared standalone PipWindow
         win.toggle_pip()
         qtbot.wait(220)
-        assert win._is_pip and is_hwnd_topmost(int(win.winId()))
-        assert is_hwnd_topmost(int(pv._top_bar.winId())) and is_hwnd_topmost(int(pv._bottom_bar.winId()))
-        assert _get_owner_hwnd(int(pv._top_bar.winId())) == int(win.winId())
-        assert pv._bottom_bar.sizeHint().width() <= 304
+        assert win._is_pip and win._pip_window.isVisible()
+        assert is_hwnd_topmost(int(win._pip_window.winId()))
+        assert not is_hwnd_topmost(int(win.winId()))
+        assert is_hwnd_topmost(int(pv._mini_pip_bar.winId()))
+        assert _get_owner_hwnd(int(pv._mini_pip_bar.winId())) == int(win._pip_window.winId())
+        assert not pv._top_bar.isVisible() and not pv._bottom_bar.isVisible()
+        assert pv._mini_pip_bar.isVisible()
+        # Manual PiP is standalone topmost (GWLP_HWNDPARENT=0), so minimizing MainWindow keeps it visible
         win.showMinimized()
         qtbot.wait(180)
-        assert all(not ov.isVisible() for ov in pv._all_overlay_windows())
+        assert win._pip_window.isVisible() and is_hwnd_topmost(int(win._pip_window.winId()))
         win.showNormal()
         qtbot.wait(220)
-        assert pv._top_bar.isVisible() and pv._bottom_bar.isVisible()
         win.toggle_pip()
         qtbot.wait(220)
-        assert not win._is_pip and not is_hwnd_topmost(int(win.winId()))
-        assert not is_hwnd_topmost(int(pv._top_bar.winId()))
-        assert not is_hwnd_topmost(int(pv._bottom_bar.winId()))
+        assert not win._is_pip and not win._pip_window.isVisible()
+        assert not is_hwnd_topmost(int(win.winId()))
+        assert not is_hwnd_topmost(int(pv._mini_pip_bar.winId()))
+        assert not pv._mini_pip_bar.isVisible()
 
         # Sleep Timer: End of episode & live timed countdown
         c.set_loop_mode(LOOP_SINGLE, show_osd=False)

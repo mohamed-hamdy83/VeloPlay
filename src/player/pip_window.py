@@ -427,6 +427,13 @@ class PipWindow(QWidget):
         self._mode = "manual" if mode == "manual" else "auto"
         self.sync_ownership()
 
+    def apply_accent_color(self, hex_color: str) -> None:
+        """Update the PiP window's 1px border color live when accent changes."""
+        color = (hex_color or "#1E88E5").strip()
+        self.setStyleSheet(
+            f"QWidget#pipWindow {{ border: 1px solid {color}; background-color: #0B0D11; }}"
+        )
+
     def set_suppress_geometry_signal(self, suppress: bool) -> None:
         self._suppress_geometry_signal = bool(suppress)
 
