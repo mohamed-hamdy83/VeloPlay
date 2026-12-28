@@ -29,6 +29,7 @@ bin/*.lib
 *.mov
 *.webm
 *.png
+!docs/screenshots/*.png
 *.jpg
 !assets/**
 
