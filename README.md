@@ -14,14 +14,12 @@ VeloPlay is a fast, modern, folder-centric desktop video player and local media 
 | ![Library View](docs/screenshots/library.png) | ![Folder Detail View](docs/screenshots/folder.png) |
 | **Player View** | **Audio Equalizer** |
 | ![Player View](docs/screenshots/player.png) | ![Audio Equalizer](docs/screenshots/player-eq.png) |
-| **Library Watch Stats** | **Themes & Playback Settings** |
-| ![Library Watch Stats](docs/screenshots/watch-stats.png) | ![Themes & Playback Settings](docs/screenshots/settings-theme.png) |
-| **AMOLED Black & List View** | **Subtitles, Shortcuts & Portable Mode** |
-| ![AMOLED Black & List View](docs/screenshots/theme-amoled.png) | ![Subtitles, Shortcuts & Portable Mode](docs/screenshots/settings-bottom.png) |
-| **Real-Time Playback Stats** | **Picture Adjustments & Night Mode** |
-| ![Real-Time Playback Stats](docs/screenshots/stats.png) | ![Picture Adjustments & Night Mode](docs/screenshots/pic-adjust.png) |
-| **Unified Picture-in-Picture** | **VeloPlay v1.0.0 Release** |
-| ![Unified Picture-in-Picture](docs/screenshots/pip.png) | ![VeloPlay v1.0.0 Release](docs/screenshots/github-release.png) |
+| **Picture Adjustments & Night Mode** | **Real-Time Playback Stats** |
+| ![Picture Adjustments & Night Mode](docs/screenshots/pic-adjust.png) | ![Real-Time Playback Stats](docs/screenshots/stats.png) |
+| **AMOLED Black & List View** | **Unified Picture-in-Picture** |
+| ![AMOLED Black & List View](docs/screenshots/theme-amoled.png) | ![Unified Picture-in-Picture](docs/screenshots/pip.png) |
+| **Library Watch Stats** | **Subtitles, Shortcuts & Portable Mode** |
+| ![Library Watch Stats](docs/screenshots/watch-stats.png) | ![Subtitles, Shortcuts & Portable Mode](docs/screenshots/settings-bottom.png) |
 
 ## Features
 
