@@ -1,6 +1,6 @@
 # VeloPlay
 
-![Version](https://img.shields.io/badge/version-1.1.0-0078D4)
+[![Version](https://img.shields.io/badge/version-1.1.0-0078D4)](https://github.com/mohamed-hamdy83/VeloPlay/releases/latest)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011-0078D4)
 ![License](https://img.shields.io/badge/license-MIT-2ECC71)
 ![Stack](https://img.shields.io/badge/stack-Python%20%7C%20PySide6%20%7C%20libmpv%20%7C%20FFmpeg%20%7C%20SQLite-1C2026)
@@ -18,8 +18,8 @@ VeloPlay is a fast, modern, folder-centric desktop video player and local media 
 | ![Picture Adjustments & Night Mode](docs/screenshots/pic-adjust.png) | ![Real-Time Playback Stats](docs/screenshots/stats.png) |
 | **AMOLED Black & List View** | **Unified Picture-in-Picture** |
 | ![AMOLED Black & List View](docs/screenshots/theme-amoled.png) | ![Unified Picture-in-Picture](docs/screenshots/pip.png) |
-| **Library Watch Stats** | **Subtitles, Shortcuts & Portable Mode** |
-| ![Library Watch Stats](docs/screenshots/watch-stats.png) | ![Subtitles, Shortcuts & Portable Mode](docs/screenshots/settings-bottom.png) |
+| **Library Watch Stats** | **Subtitles, Shortcuts, Portable & Updates** |
+| ![Library Watch Stats](docs/screenshots/watch-stats.png) | ![Subtitles, Shortcuts, Portable & Updates](docs/screenshots/settings-bottom.png) |
 
 ## Features
 
@@ -54,9 +54,9 @@ VeloPlay is a fast, modern, folder-centric desktop video player and local media 
 ### Customization, Portability & Updates
 - **Themes & accents:** **Dark Slate** and **AMOLED Black** base themes paired with 4 accent presets (Velo Blue / Cyan, Emerald, Violet, Amber), applied live.
 - **Shortcut presets & remapping:** switch between **VLC (Default)**, **YouTube**, and **mpv** presets, click-to-rebind any action, and get live duplicate-key conflict warnings.
-- **Portable Mode:** drop an empty `portable.flag` or `portable.txt` file beside `VeloPlay.exe` (or the project root when running from source) to store all settings, database, and cache under `./data/` instead of `%APPDATA%\VeloPlay`.
+- **Portable Mode:** drop an empty `portable.flag` or `portable.txt` file beside `VeloPlay.exe` (or the project root when running from source) to store all settings, database, and cache under `./data/` instead of `%APPDATA%\VeloPlay` (the Portable ZIP ships with `portable.flag` already included).
 - **Watch-history backup:** export and import watch progress, delays, folder preferences, bookmarks, and Watch Later queue as JSON.
-- **Velopack in-app updates:** performs a background check once per launch on startup (toggleable in Settings) plus manual **Check for Updates** in Settings, shows a download progress dialog, and saves playback progress, volume, EQ, and video adjustments before restarting to apply. Subsequent releases deliver compact delta updates, while Portable Mode, dev builds, and offline or error cases gracefully fall back to a notify-and-link dialog pointing to GitHub Releases.
+- **Velopack in-app updates:** performs a background check once per launch on startup (toggleable) plus manual **Check for Updates** in Settings, shows a download progress dialog, and saves playback progress, volume, EQ, and video adjustments before restarting to apply. Subsequent releases deliver compact delta updates, while Portable Mode, dev builds, and offline or error cases gracefully fall back to a notify-and-link dialog pointing to GitHub Releases.
 
 ## Shortcut Presets
 
@@ -67,7 +67,7 @@ VeloPlay is a fast, modern, folder-centric desktop video player and local media 
 | Toggle Fullscreen | `F` | `F` | `F` |
 | Toggle Picture-in-Picture | `Alt+P` | `Alt+P` | `Alt+P` |
 | Toggle Screen Lock | — | — | — |
-| Play / Pause (alt key; Space stays active) | — | `K` | `P` |
+| Play / Pause (alt key; Space tap/hold stays active) | — | `K` | `P` |
 | Seek Backward (Short) | `Left` | `J` | `Left` |
 | Seek Forward (Short) | `Right` | `L` | `Right` |
 | Seek Backward (Fine) | `Shift+Left` | `Left` | `Shift+Left` |
@@ -107,12 +107,12 @@ VeloPlay is a fast, modern, folder-centric desktop video player and local media 
 
 ## Installation
 
-Prebuilt Windows 11 releases are published on [GitHub Releases](https://github.com/mohamed-hamdy83/VeloPlay/releases):
+Prebuilt 64-bit Windows 11 releases are published on [GitHub Releases](https://github.com/mohamed-hamdy83/VeloPlay/releases/latest):
 
 - **Installer:** `VeloPlay-win-Setup.exe` — Windows installer with automatic in-app updates (installs to `%LOCALAPPDATA%\VeloPlay`; user data stays in `%APPDATA%\VeloPlay`).
   - *Upgrading from v1.0.0 (Inno Setup):* uninstall v1.0.0 via **Settings → Apps → Installed apps** first; your library and settings in `%APPDATA%\VeloPlay` are preserved.
   - *SmartScreen notice:* because the installer is unsigned, Windows SmartScreen may prompt you to click **More info → Run anyway**.
-- **Portable ZIP:** `VeloPlay-1.1.0-Portable-win64.zip` — extract anywhere; ships pre-configured with an empty `portable.flag` so data stays in `./data/` and uses notify-and-link updates rather than overwriting the portable folder.
+- **Portable ZIP:** `VeloPlay-1.1.0-Portable-win64.zip` — extract anywhere; ships pre-configured with an empty `portable.flag` so all data stays in `./data/`, and uses notify-and-link updates instead of overwriting the portable folder.
 
 ## Running From Source
 
@@ -123,18 +123,25 @@ Prebuilt Windows 11 releases are published on [GitHub Releases](https://github.c
   - `bin/libmpv-2.dll`
   - `bin/ffmpeg.exe`
   - `bin/ffprobe.exe`
-- **Packaging only:** .NET 10 SDK and Velopack `vpk` CLI `1.2.161` (required to produce Windows releases with `build.py`; add `--download-previous` on subsequent releases to download the prior GitHub release and generate compact delta `.nupkg` packages).
+- **Packaging only:** .NET 8 SDK or later and Velopack `vpk` CLI `1.2.161` (`dotnet tool install --global vpk --version 1.2.161`) to produce Windows releases with `build.py`; add `--download-previous` on subsequent releases to download the prior GitHub release and generate compact delta `.nupkg` packages.
+- **Dev & packaging tools (not in `requirements.txt`):** install `pytest` to run the test suite and `pyinstaller` to build executables via `build.py`.
 
 ### Commands (PowerShell)
 
 ```powershell
+# Clone and set up virtual environment
+git clone https://github.com/mohamed-hamdy83/VeloPlay.git
+Set-Location VeloPlay
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
+
 # Launch VeloPlay
 .\.venv\Scripts\python.exe main.py
 
-# Run test suite
+# Run test suite (requires pytest installed in .venv)
 .\.venv\Scripts\pytest.exe -q --tb=short -p no:faulthandler tests/
 
-# Build packaged executable, Portable ZIP, and Velopack installer
+# Build packaged executable, Portable ZIP, and Velopack installer (requires pyinstaller, .NET 8+, and vpk)
 .\.venv\Scripts\python.exe build.py
 
 # Subsequent releases: also download previous release for delta .nupkg generation
@@ -175,7 +182,7 @@ VeloPlay/
 │   │   └── subtitles.py      # Subtitle styling & language helpers
 │   ├── services/
 │   │   ├── opensubtitles.py  # OpenSubtitles integration
-│   │   └── single_instance.py# Single-instance launcher guard
+│   │   └── single_instance.py # Single-instance launcher guard
 │   └── ui/
 │       ├── dialogs.py        # Queue, stats & root-folder dialogs
 │       ├── folder_detail_view.py
@@ -191,17 +198,18 @@ VeloPlay/
 ├── LICENSE
 ├── README.md
 ├── SPEC.md
-└── THIRD_PARTY_NOTICES.txt
+├── THIRD_PARTY_NOTICES.txt
+└── VeloPlay.spec
 ```
 
 ## Third-Party Licenses & Credits
 
 - **[PySide6 (Qt for Python)](https://doc.qt.io/qtforpython-6/)** — LGPLv3 / GPLv3 (see Qt licensing for distribution options).
 - **[Velopack (`1.2.161`)](https://velopack.io/)** — MIT License.
-- **[mpv / libmpv](https://mpv.io/)** (`bin/libmpv-2.dll`, loaded via [`python-mpv`](https://github.com/jaseg/python-mpv)) — No license or README file is present alongside `bin/libmpv-2.dll` in this workspace. Please verify the exact build license of your `libmpv-2.dll` binary (LGPLv2.1+ or GPLv2+/GPLv3+ depending on how it was compiled) before redistributing it.
-- **[FFmpeg / ffprobe](https://ffmpeg.org/)** (`bin/ffmpeg.exe`, `bin/ffprobe.exe`) — The local build (`9.1-essentials_build-www.gyan.dev`) is configured with `--enable-gpl --enable-version3` (no `--enable-nonfree`), which places it under the **GNU General Public License v3.0 or later (GPLv3+)**.
+- **[mpv / libmpv](https://mpv.io/)** (`bin/libmpv-2.dll`, version `v0.42.0-269-gafd386480`, loaded via [`python-mpv`](https://github.com/jaseg/python-mpv)) — No separate license or README file accompanies the bundled `bin/libmpv-2.dll` binary; depending on its compile configuration (GPLv2+/GPLv3+ or LGPLv2.1+), redistribution carries the corresponding license and source-offer obligations.
+- **[FFmpeg / ffprobe](https://ffmpeg.org/)** (`bin/ffmpeg.exe`, `bin/ffprobe.exe`) — The bundled build (`9.1-essentials_build-www.gyan.dev`) is configured with `--enable-gpl --enable-version3` (no `--enable-nonfree`), which places it under the **GNU General Public License v3.0 or later (GPLv3+)**.
 
-> Note: Because the local FFmpeg build is GPLv3+ (and prebuilt `libmpv-2.dll` packages are commonly GPL-licensed), redistributing those binaries together with VeloPlay carries GPL source-offer and notice obligations even though VeloPlay's own source code is MIT-licensed. See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for full component notices and licensing details.
+> Note: Because the bundled FFmpeg/ffprobe build is GPLv3+ (and prebuilt `libmpv-2.dll` builds are commonly GPL-licensed), redistributing those binaries together with VeloPlay carries GPL notice and source-offer obligations even though VeloPlay's own source code is MIT-licensed. See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for full component notices and licensing details.
 
 ## License
 
